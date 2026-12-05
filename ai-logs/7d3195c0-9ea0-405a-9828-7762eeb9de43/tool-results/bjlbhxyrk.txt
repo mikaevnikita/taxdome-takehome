@@ -1,0 +1,335 @@
+"""T-2: ``POST /v1/bulk-payments`` denies an unaffordable request with 422 (AC-2, AC-9, FR-7).
+
+The application is built by the composition root ``build_app`` against the real test database
+(service account ``app``) and driven through FastAPI's ``TestClient``.
+
+A payer whose balance is below the server-computed total gets 422 with exactly the contract's
+``Error`` body (code ``insufficient_funds``, the fixed message, no ``details``). No bulk payment,
+payment or ledger entry is written and no balance changes (INV-7); the denial is stored under the
+idempotency key (FR-12, architecture 6 step 5). Replaying it belongs to T-5.
+"""
+
+import json
+import warnings
+from collections.abc import Callable, Iterator
+from typing import Any
+from uuid import uuid4
+
+import httpx
+import pytest
+from sqlalchemy import Engine, text
+from starlette.exceptions import StarletteDeprecationWarning
+
+from firm_payments.domain.firm import Firm
+from firm_payments.infrastructure.config import Settings
+from firm_payments.interface.schemas import ErrorResponse
+from firm_payments.main import build_app
+
+# Same narrow suppression as in test_bulk_payments_happy_path.py: Starlette 1.x warns once, at
+# import, that its TestClient prefers `httpx2` over the approved `httpx`.
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", StarletteDeprecationWarning)
+    from fastapi.testclient import TestClient
+
+pytestmark = pytest.mark.integration
+
+ENDPOINT = "/v1/bulk-payments"
+INSUFFICIENT_FUNDS_BODY = {
+    "error": {
+        "code": "insufficient_funds",
+        "message": "The paying firm does not have enough funds for all payments in the request.",
+    }
+}
+"""The exact 422 body of the contract (api/openapi.yaml example), without ``details``."""
+CreateFirms = Callable[..., tuple[Firm, ...]]
+
+
+# --- fixtures and helpers ------------------------------------------------------------------
+
+
+@pytest.fixture
+def api_client(migrated_database: None, app_database_url: str) -> Iterator[TestClient]:
+    """The service as wired by ``build_app`` on the test database, with its lifespan running."""
+    app = build_app(Settings(database_url=app_database_url, db_pool_size=2, log_level="INFO"))
+    with TestClient(app) as client:
+        yield client
+
+
+def new_key() -> str:
+    """A fresh valid idempotency key (a UUID, as the contract suggests)."""
+    return str(uuid4())
+
+
+def post(client: TestClient, body: dict[str, Any], key: str) -> httpx.Response:
+    """POST ``body`` as JSON with ``key`` in ``Idempotency-Key``."""
+    response: httpx.Response = client.post(
+        ENDPOINT,
+        content=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "Idempotency-Key": key},
+    )
+    return response
+
+
+def request_body(payer: Firm, *payments: tuple[str, Firm, str]) -> dict[str, Any]:
+    """A bulk payment request body: ``payments`` are ``(amount, payee, description)``."""
+    return {
+        "payer_firm_uuid": str(payer.uuid),
+        "payments": [
+            {"amount": amount, "payee_firm_uuid": str(payee.uuid), "description": description}
+            for amount, payee, description in payments
+        ],
+    }
+
+
+def balances(engine: Engine, *firms: Firm) -> list[int]:
+    """Committed balances of ``firms`` in argument order."""
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text("SELECT id, balance_cents FROM firms WHERE id = ANY(:ids)"),
+            {"ids": [firm.id for firm in firms]},
+        ).tuples()
+        by_id = {int(firm_id): int(cents) for firm_id, cents in rows}
+    return [by_id[firm.id] for firm in firms]
+
+
+def table_counts(engine: Engine) -> dict[str, int]:
+    """Row counts of every table the endpoint may write."""
+    tables = ("idempotency_keys", "bulk_payments", "payments", "ledger_entries")
+    with engine.connect() as conn:
+        return {
+            table: int(conn.execute(text(f"SELECT count(*) FROM {table}")).scalar_one())  # noqa: S608
+            for table in tables
+        }
+
+
+def stored_outcome(engine: Engine, key: str) -> list[Any]:
+    """The ``outcome`` JSON stored for ``key`` (one element per stored row, 0 or 1)."""
+    with engine.connect() as conn:
+        return list(
+            conn.execute(
+                text("SELECT outcome FROM idempotency_keys WHERE key = :k"), {"k": key}
+            ).scalars()
+        )
+
+
+def payer_and_payees(create_firms: CreateFirms, payer_cents: int) -> tuple[Firm, Firm, Firm]:
+    """A payer with ``payer_cents`` and two payees with $0.00 and $2.50."""
+    payer, first, second = create_firms(payer_cents, 0, 250)
+    return payer, first, second
+
+
+# --- AC-2: insufficient funds -> 422, nothing written --------------------------------------
+
+AC2_CASES = [
+    pytest.param(10_000, [("100.01", 0, "One cent too much")], id="one payment of 100.01"),
+    pytest.param(
+        10_000,
+        [("50.00", 0, "Half"), ("50.01", 1, "Half and a cent")],
+        id="each fits, the sum is one cent too much",
+    ),
+    pytest.param(
+        10_000,
+        [("40", 0, "First"), ("40", 0, "Second"), ("20.01", 0, "Third")],
+        id="three payments to one payee",
+    ),
+    pytest.param(9_999, [("100", 1, "Exactly 100 from 99.99")], id="balance one cent short"),
+    pytest.param(0, [("0.01", 0, "One cent from nothing")], id="zero balance pays one cent"),
+    pytest.param(
+        199_999_999_999,
+        [("1000000000", 0, "Largest"), ("1000000000.00", 1, "Largest again")],
+        id="two largest payments, one cent short",
+    ),
+]
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(("payer_cents", "payments"), AC2_CASES)
+def test_payer_without_enough_funds_gets_422_and_nothing_changes(
+    payer_cents: int,
+    payments: list[tuple[str, int, str]],
+    create_firms: CreateFirms,
+    api_client: TestClient,
+    owner_engine: Engine,
+) -> None:
+    """AC-2 / AC-9 / INV-7: 422 ``insufficient_funds`` with the contract body; no payment,
+    bulk payment, ledger entry or balance change (FR-7, FR-11)."""
+    # Given a payer whose balance is below the total of the request
+    payer, first, second = payer_and_payees(create_firms, payer_cents)
+    payees = (first, second)
+    body = request_body(payer, *((amount, payees[i], text_) for amount, i, text_ in payments))
+    key = new_key()
+    before = table_counts(owner_engine)
+
+    # When it sends the request
+    response = post(api_client, body, key)
+
+    # Then the whole request is denied with exactly the contract's 422 body
+    assert response.status_code == 422, response.text
+    assert response.headers["content-type"] == "application/json"
+    assert response.json() == INSUFFICIENT_FUNDS_BODY
+
+    # And no balance changed and nothing but the idempotency key was written
+    assert balances(owner_engine, payer, first, second) == [payer_cents, 0, 250]
+    after = table_counts(owner_engine)
+    assert after == {**before, "idempotency_keys": before["idempotency_keys"] + 1}
+
+    # And the denial is stored under the key
+    [outcome] = stored_outcome(owner_engine, key)
+    assert outcome["code"] == "insufficient_funds"
+    assert outcome["message"] == INSUFFICIENT_FUNDS_BODY["error"]["message"]
+
+
+@pytest.mark.timeout(60)
+def test_422_body_conforms_to_the_error_schema_without_details(
+    create_firms: CreateFirms, api_client: TestClient
+) -> None:
+    """Contract ``Error``: exactly ``error.code`` and ``error.message``; ``details`` only on 400."""
+    payer, payee = create_firms(10_000, 0)
+
+    response = post(api_client, request_body(payer, ("100.01", payee, "Too much")), new_key())
+
+    assert response.status_code == 422, response.text
+    body = response.json()
+    assert set(body) == {"error"}
+    assert set(body["error"]) == {"code", "message"}
+    ErrorResponse.model_validate(body)
+
+
+@pytest.mark.timeout(60)
+def test_422_body_does_not_reveal_the_balance_or_the_total(
+    create_firms: CreateFirms, api_client: TestClient
+) -> None:
+    """FR-11 / INV-12: the denial message is fixed; no amounts, uuids or internals are echoed."""
+    payer, payee = create_firms(123_456, 0)
+
+    response = post(api_client, request_body(payer, ("1234.57", payee, "Secret-ish")), new_key())
+
+    assert response.status_code == 422, response.text
+    for leaked in ("1234.56", "123456", "1234.57", "123457", str(payer.uuid), "Secret-ish"):
+        assert leaked not in response.text
+
+
+@pytest.mark.timeout(60)
+def test_after_a_denial_the_payer_can_still_pay_exactly_its_balance(
+    create_firms: CreateFirms, api_client: TestClient, owner_engine: Engine
+) -> None:
+    """AC-2 then AC-3: the denial left the payer intact; $100.00 then pays exactly $100.00."""
+    # Given a payer with $100.00 whose request of $100.01 was denied
+    payer, first, second = create_firms(10_000, 0, 250)
+    denied = post(
+        api_client,
+        request_body(payer, ("50", first, "Half"), ("50.01", second, "Half and a cent")),
+        new_key(),
+    )
+    assert denied.status_code == 422, denied.text
+
+    # When it sends an affordable request with a new key
+    accepted = post(
+        api_client,
+        request_body(payer, ("50", first, "Half"), ("50", second, "Other half")),
+        new_key(),
+    )
+
+    # Then it is accepted and the balances move only once, by the accepted request
+    assert accepted.status_code == 201, accepted.text
+    assert accepted.json()["total"] == "100.00"
+    assert balances(owner_engine, payer, first, second) == [0, 5_000, 5_250]
+__init__.py
+test_denial_response.py
+test_make_bulk_payment_denial.py
+test_make_bulk_payment.py
+test_money.py
+test_result_response.py
+test_transfer_insufficient_funds.py
+test_transfer.py
+# Traceability — acceptance criteria and invariants → tests
+
+Maintained by `test-writer`. One section per todo item; test ids are `file::test` (parametrised
+cases collapsed). Invariants (INV-n) refer to `docs/security-model.md` section 4.
+
+## SETUP-1 — project setup, database schema, seed (AC: SETUP)
+
+All tests run against the real PostgreSQL 17 test database `firm_payments_test`
+(`make test`); the session migrates it from a clean state (`downgrade base` → `upgrade head`).
+
+| Requirement (SETUP-1 / design) | Tests |
+|---|---|
+| Test infrastructure: clean-state migration, rolled-back owner/app connections, `*_test` safety guard, layout `tests/{unit,integration,api}` | `tests/conftest.py` (fixtures `migrated_database`, `clean_database`, `owner_conn`, `app_conn`, `owner_engine`, `app_engine`); used by every test below |
+| Schema: exactly the designed tables; columns 64-bit `BIGINT`, native `UUID`, `JSONB`, `timestamptz DEFAULT now()`; identity `ALWAYS` (architecture §5) | `tests/integration/test_schema_catalog.py::test_public_schema_has_exactly_the_designed_tables_plus_alembic_version`, `::test_table_columns_have_the_designed_types_nullability_identity_and_defaults`, `::test_database_is_at_revision_0001_after_migration`; `tests/integration/test_schema_constraints.py::test_firm_id_is_generated_always_and_rejects_an_explicit_value`, `::test_firm_rejects_null_in_every_required_column`, `::test_idempotency_key_rejects_null_request_hash`, `::test_idempotency_outcome_is_nullable_and_created_at_defaults_to_transaction_time`, `::test_payment_created_at_defaults_to_transaction_time`, `::test_firm_uuid_matches_regardless_of_letter_case` |
+| CHECK constraints (catalog) | `tests/integration/test_schema_catalog.py::test_check_constraints_are_exactly_the_designed_ones` |
+| INV-1 balance ≥ 0 / INV-2 balance ≤ 9e18 (firms, opening balance) | `tests/integration/test_schema_constraints.py::test_firm_accepts_balance_and_opening_balance_at_the_bounds`, `::test_firm_rejects_balance_outside_the_bounds_and_writes_nothing`, `::test_debit_that_would_make_a_balance_negative_is_rejected_and_balance_is_unchanged`, `::test_credit_that_would_exceed_the_balance_limit_is_rejected_and_balance_is_unchanged` |
+| INV-11 amounts 1..1e11, total > 0 | `tests/integration/test_schema_constraints.py::test_payment_accepts_amounts_within_the_bounds`, `::test_payment_rejects_amounts_outside_the_bounds_and_writes_nothing`, `::test_bulk_payment_accepts_a_total_of_one_cent`, `::test_bulk_payment_rejects_a_total_that_is_not_positive` |
+| Description 1..500 characters | `tests/integration/test_schema_constraints.py::test_payment_accepts_descriptions_of_1_to_500_characters`, `::test_payment_rejects_an_empty_or_too_long_description` |
+| INV-10 payer ≠ payee | `tests/integration/test_schema_constraints.py::test_payment_rejects_a_firm_paying_itself` |
+| Idempotency key pattern `^[A-Za-z0-9_-]{1,64}$` | `tests/integration/test_schema_constraints.py::test_idempotency_key_accepts_the_designed_alphabet_up_to_64_characters`, `::test_idempotency_key_rejects_empty_too_long_and_foreign_characters` |
+| INV-4 ledger amount ≠ 0, signed entries, credit linked to payment | `tests/integration/test_schema_constraints.py::test_ledger_entry_accepts_signed_non_zero_amounts`, `::test_ledger_entry_rejects_a_zero_amount_and_writes_nothing`, `::test_ledger_entry_links_a_credit_to_its_payment` |
+| Foreign keys, no cascades | `tests/integration/test_schema_catalog.py::test_foreign_keys_are_exactly_the_designed_ones_and_never_cascade`, `::test_foreign_keys_are_single_column`; `tests/integration/test_schema_constraints.py::test_bulk_payment_rejects_an_unknown_payer_or_idempotency_key`, `::test_payment_rejects_unknown_references`, `::test_ledger_entry_rejects_unknown_references`, `::test_firm_referenced_by_a_payment_cannot_be_deleted` |
+| Uniqueness: firm uuid, bulk payment uuid, INV-8 idempotency key (PK + `UNIQUE` on bulk_payments) | `tests/integration/test_schema_catalog.py::test_primary_and_unique_keys_are_exactly_the_designed_ones`; `tests/integration/test_schema_constraints.py::test_firm_uuid_is_unique`, `::test_bulk_payment_uuid_is_unique`, `::test_idempotency_key_is_the_primary_key`, `::test_one_idempotency_key_links_to_at_most_one_bulk_payment` |
+| INV-8 key claim under concurrency (basis of AC-14b; key not consumed by a rollback, ADR 0003) | `tests/integration/test_idempotency_key_claim_concurrency.py::test_second_claim_of_a_key_waits_for_the_first_and_inserts_nothing_after_its_commit`, `::test_second_claim_of_a_key_wins_it_when_the_first_transaction_rolls_back` |
+| Indexes | `tests/integration/test_schema_catalog.py::test_secondary_indexes_exist_on_payments_and_ledger_lookup_columns` |
+| INV-6 append-only ledger (trigger, every role) | `tests/integration/test_schema_catalog.py::test_the_only_user_trigger_is_the_ledger_append_only_trigger`; `tests/integration/test_ledger_append_only_and_grants.py::test_owner_cannot_update_or_delete_a_ledger_entry_and_the_entry_is_unchanged`, `::test_app_cannot_change_or_remove_its_own_ledger_entries` |
+| Roles and grants (`app`: designed grants only, owns nothing, no DDL; `autotest_reader`: SELECT only; Q-8) | `tests/integration/test_ledger_append_only_and_grants.py::test_role_has_exactly_the_designed_table_privileges`, `::test_no_column_level_privileges_widen_the_table_grants`, `::test_service_and_reader_roles_are_plain_login_roles`, `::test_service_and_reader_roles_own_nothing_and_cannot_create_in_public`, `::test_app_is_denied_everything_outside_its_grants`, `::test_app_writes_a_balanced_transfer_with_only_its_grants` |
+| INV-3 a failed transaction leaves no partial writes | `tests/integration/test_ledger_append_only_and_grants.py::test_a_transaction_that_fails_half_way_leaves_no_partial_writes` |
+| Migrations: single head, clean-state upgrade, upgrade → downgrade → upgrade, idempotent upgrade, no URL fallback | `tests/integration/test_migrations.py::test_migration_history_is_linear_with_the_single_head_0001`, `::test_upgrade_downgrade_upgrade_round_trip_restores_the_full_schema`, `::test_upgrade_head_on_an_up_to_date_database_changes_nothing`, `::test_migrations_refuse_to_run_without_the_owner_url` |
+| `infrastructure/tables.py` mirrors migration 0001 | `tests/integration/test_table_definitions_mirror_migrations.py::test_tables_module_defines_exactly_the_designed_tables`, `::test_table_definition_matches_the_migrated_columns`, `::test_table_definition_matches_the_migrated_keys` |
+| Seed: sample firms of `docs/REQ.md` with opening = balance; re-runnable; identity advanced; no ledger rows | `tests/integration/test_seed.py::test_seed_creates_the_three_sample_firms_with_their_balances`, `::test_seed_is_re_runnable_and_never_overwrites_existing_firms`, `::test_seed_moves_the_identity_past_the_sample_ids`, `::test_seed_writes_no_payments_ledger_entries_or_idempotency_keys` |
+
+Out of scope for SETUP-1 (covered by their own items): business behaviour of the use case,
+amount parsing, HTTP contract (T-1 … T-8), reconciliation script (T-7), configuration (T-8).
+
+## T-1 — happy path and mandatory Idempotency-Key (AC-1, AC-3, AC-4, AC-6a)
+
+Unit tests run without a database (`tests/unit/`); the use case is tested with a fake unit of
+work at the port boundary. Integration and API tests run against the real PostgreSQL test
+database as the service account `app`; the API tests drive the app built by `build_app` through
+FastAPI's `TestClient`. Shared fixtures added to `tests/conftest.py`: `create_firms` (committed
+firms with random uuids, opening = balance) and `seeded_sample_firms` (clean schema +
+`scripts/seed_sample.sql`).
+
+| AC / requirement | Tests |
+|---|---|
+| **AC-1** sample request → 201, three payments, Pinecrest 36,748.75, Lopez 1,700.75, Nair 14,050.50, total 13,251.25 (FR-1, FR-6, FR-8, FR-11) | `tests/api/test_bulk_payments_happy_path.py::test_sample_request_from_the_task_is_accepted_with_the_expected_balances`; `tests/unit/test_transfer.py::test_plans_the_sample_request_with_the_balances_from_the_task`; `tests/unit/test_result_response.py::test_renders_the_sample_result_as_the_contract_example_with_status_201`; `tests/integration/test_sql_unit_of_work_happy_path.py::test_accepted_transfer_writes_payments_ledger_and_balances_in_one_transaction` |
+| **AC-3** $100.00 balance pays exactly $100.00 → 201, balance $0.00 (FR-7, FR-8) | `tests/api/test_bulk_payments_happy_path.py::test_payer_with_100_dollars_paying_exactly_100_dollars_ends_at_zero`; `tests/unit/test_transfer.py::test_payer_may_spend_its_whole_balance_and_ends_at_zero`; `tests/unit/test_make_bulk_payment.py::test_payer_with_exactly_the_total_is_debited_to_zero`; `tests/integration/test_sql_unit_of_work_happy_path.py::test_use_case_on_the_real_database_pays_exactly_the_balance` |
+| **AC-4** `"300"`, `"5800.5"`, `"1200.75"`, `"0.01"` → 30000, 580050, 120075, 1 cents (FR-2) | `tests/unit/test_money.py::test_parses_the_task_amounts_into_exact_cents`, `::test_parses_valid_amounts_with_zero_one_or_two_decimals`, `::test_accepts_the_smallest_amount_of_one_cent`, `::test_accepts_the_largest_amount_of_one_billion_dollars`, `::test_formats_cents_as_dollars_with_exactly_two_decimals`, `::test_formatting_a_parsed_amount_keeps_its_value`; `tests/api/test_bulk_payments_happy_path.py::test_amounts_from_the_task_are_stored_as_exact_cents_and_echoed_with_two_decimals`; `tests/unit/test_transfer.py::test_a_single_payment_of_one_cent_is_planned` |
+| **AC-6a** missing / empty / 65 characters / foreign characters `Idempotency-Key` → 400 naming the key, nothing written (FR-3, FR-12) | `tests/api/test_bulk_payments_happy_path.py::test_rejects_a_missing_or_malformed_idempotency_key_with_400_and_writes_nothing` (missing, empty, 65 chars, space, dot, slash, plus, colon, quote, non-ASCII), `::test_rejected_key_error_does_not_echo_the_key`; valid boundary keys: `::test_accepts_every_key_of_the_allowed_alphabet_up_to_64_characters` (uuid, 64 chars, 1 char, every allowed class) |
+| FR-6 several payments to one payee: separate payments, payee credited with their sum | `tests/unit/test_transfer.py::test_several_payments_to_the_same_payee_credit_their_sum_once_per_firm`; `tests/unit/test_make_bulk_payment.py::test_lock_covers_the_payer_and_each_distinct_payee_once`; AC-1 tests above |
+| FR-11 / contract `BulkPaymentResult` (exact keys, lowercase uuids, `AmountOut`, int64 ids, `created_at` ISO 8601 UTC, request order, server-computed total, `application/json`) | `tests/api/test_bulk_payments_happy_path.py::test_created_response_conforms_to_the_bulk_payment_result_schema`, `::test_payer_and_payee_uuids_are_accepted_in_upper_case_and_returned_in_lower_case`; `tests/unit/test_result_response.py::test_created_at_is_rendered_in_utc_whatever_the_input_time_zone`, `::test_small_amounts_and_large_ids_are_rendered_exactly`, `::test_descriptions_are_returned_as_stored` |
+| Contract `400` error body (`invalid_request`, fixed message, `details[].field = Idempotency-Key`, no echo of input) | `tests/api/test_bulk_payments_happy_path.py::test_rejects_a_missing_or_malformed_idempotency_key_with_400_and_writes_nothing`, `::test_rejected_key_error_does_not_echo_the_key` |
+| Use case transaction script: enter → claim → lock → set balances → add → save outcome → commit → exit; one unit of work per call (architecture 4, 6) | `tests/unit/test_make_bulk_payment.py::test_accepted_payment_runs_claim_lock_write_save_and_commit_in_this_order`, `::test_each_execution_uses_a_new_unit_of_work` |
+| `request_hash`: SHA-256 hex, canonical (key excluded, equal for equal parsed requests, sensitive to payer / amount / payee / description / order / count, no field-boundary collisions) (FR-12) | `tests/unit/test_make_bulk_payment.py::test_request_hash_is_a_sha256_hex_digest`, `::test_request_hash_is_the_same_for_equal_requests_built_separately`, `::test_request_hash_ignores_the_idempotency_key`, `::test_request_hash_changes_when_any_part_of_the_request_changes`, `::test_request_hash_does_not_confuse_field_boundaries` |
+| INV-8 key claim: `True` once, then `False`; hash stored, outcome NULL until saved; outcome stored and read back equal (ADR 0003) | `tests/integration/test_sql_unit_of_work_happy_path.py::test_claim_returns_true_for_a_new_key_and_false_once_it_is_taken`, `::test_a_claimed_key_has_its_hash_and_no_outcome_until_one_is_saved`, `::test_saved_outcome_is_read_back_as_an_equal_result_with_its_request_hash`; API: outcome stored in the AC-1 test |
+| INV-9 / db-concurrency rule 2: firms resolved and locked `FOR UPDATE` in one statement, id order, unknown uuids absent | `tests/integration/test_sql_unit_of_work_happy_path.py::test_lock_by_uuids_returns_existing_firms_in_id_order_and_skips_unknown_ones`, `::test_lock_by_uuids_holds_row_locks_until_the_transaction_ends`; `tests/unit/test_transfer.py::test_new_balances_are_sorted_by_firm_id_whatever_the_request_order` |
+| INV-4 ledger: one bulk payment, debit `-total` (no payment), one credit per payment linked to it, entries sum to zero; FR-10 creation time | `tests/integration/test_sql_unit_of_work_happy_path.py::test_accepted_transfer_writes_payments_ledger_and_balances_in_one_transaction`, `::test_result_created_at_is_the_stored_creation_time_of_the_bulk_payment`; API AC-1 / AC-3 tests |
+| INV-5 / NFR-4 `balance = opening + Σ entries` for every involved firm; debit = Σ credits | `tests/integration/test_sql_unit_of_work_happy_path.py::test_accepted_transfer_writes_payments_ledger_and_balances_in_one_transaction`, `::test_use_case_on_the_real_database_pays_exactly_the_balance`; `tests/api/test_bulk_payments_happy_path.py` AC-1 and AC-3 tests; `tests/unit/test_transfer.py::test_an_accepted_plan_conserves_money` |
+| INV-3 / NFR-3 one transaction, all or nothing (no commit, exception, invisible before commit) | `tests/integration/test_sql_unit_of_work_happy_path.py::test_leaving_the_unit_of_work_without_commit_persists_nothing`, `::test_an_exception_inside_the_unit_of_work_rolls_back_and_propagates`, `::test_uncommitted_writes_are_invisible_to_other_connections`, `::test_set_balances_changes_exactly_the_listed_firms`; `tests/unit/test_make_bulk_payment.py::test_failure_while_writing_propagates_and_nothing_is_committed` |
+| INV-2 / NFR-5 positive bounds (1 cent, $1,000,000,000.00, payee exactly at `MAX_BALANCE_CENTS`), documented limits | `tests/unit/test_money.py::test_accepts_the_smallest_amount_of_one_cent`, `::test_accepts_the_largest_amount_of_one_billion_dollars`, `::test_service_limits_have_the_documented_values`; `tests/unit/test_transfer.py::test_a_payee_may_reach_exactly_the_balance_limit` |
+| Immutability of value objects / plans | `tests/unit/test_money.py::test_money_is_immutable`; `tests/unit/test_transfer.py::test_a_plan_is_immutable`, `::test_planning_does_not_change_the_firms_it_was_given` |
+
+Out of scope for T-1 (own items): denials and their 422 bodies (T-2, T-4), the amount rejection
+matrix and body validation (T-3), replay and 409 (T-5), concurrency (T-6), reconciliation script
+(T-7), configuration and health (T-8).
+
+## T-2 — insufficient funds: deny the whole request with 422, no partial writes (AC-2, AC-9)
+
+Unit tests run without a database; the use case is tested with a recording fake unit of work at
+the port boundary. Integration and API tests run against the real PostgreSQL test database as the
+service account `app` (API through `build_app` + `TestClient`). The "unknown payee" part of AC-9
+belongs to T-4, the "invalid last payment -> 400" part to T-3; replay of a stored denial and 409
+belong to T-5.
+
+| AC / requirement | Tests |
+|---|---|
+| **AC-2** $100.00 balance, payments totalling $100.01 -> 422 `insufficient_funds`, exact contract body (no `details`), no payment / bulk payment / ledger entry, no balance change for payer and payees (FR-7, FR-11) | `tests/api/test_bulk_payments_insufficient_funds.py::test_payer_without_enough_funds_gets_422_and_nothing_changes` (one payment of 100.01; each fits but the sum is one cent too much; three payments to one payee; balance one cent short; zero balance pays one cent; two largest payments one cent short); `tests/integration/test_sql_unit_of_work_insufficient_funds.py::test_use_case_denies_100_dollars_and_1_cent_and_stores_only_the_denial`; `tests/unit/test_make_bulk_payment_denial.py::test_denied_request_claims_locks_saves_the_denial_and_commits_without_writing`, `::test_payer_one_cent_short_is_denied_and_nothing_is_written`, `::test_several_payments_to_one_payee_exceeding_the_balance_are_denied` |
+| FR-7 funds check in the domain: balance < server-computed total -> `InsufficientFunds(balance, total)`; equal is accepted (T-1) | `tests/unit/test_transfer_insufficient_funds.py::test_denies_a_payer_with_100_dollars_paying_100_dollars_and_1_cent`, `::test_denies_when_only_the_sum_of_several_payments_exceeds_the_balance`, `::test_denies_when_payments_to_the_same_payee_together_exceed_the_balance`, `::test_denies_a_payer_with_a_zero_balance_paying_one_cent`, `::test_denies_the_largest_request_when_the_balance_is_one_cent_short`, `::test_a_denied_plan_leaves_the_given_firms_unchanged`; equality: T-1 `tests/unit/test_transfer.py::test_payer_may_spend_its_whole_balance_and_ends_at_zero` |
+| Check order (architecture 3): funds (3) before the payee balance limit (4) | `tests/unit/test_transfer_insufficient_funds.py::test_insufficient_funds_is_reported_before_a_payee_balance_limit_breach` |
+| `denial_for`: `InsufficientFunds` -> `Denial("insufficient_funds", fixed message)`; message independent of amounts; `TypeError` for a non-denial error | `tests/unit/test_make_bulk_payment_denial.py::test_maps_insufficient_funds_to_its_code_and_fixed_message`, `::test_denial_message_does_not_depend_on_the_amounts_of_the_request`, `::test_insufficient_funds_message_is_the_one_of_the_contract`, `::test_refuses_to_map_an_error_that_is_not_a_business_denial` (InvalidAmount, base DomainError) |
+| Contract 422 `Error` body: `denial_response` -> 422, `application/json`, exactly `code` + `message`, no `details`, no `Retry-After`; every denial code schema-valid | `tests/unit/test_denial_response.py::test_renders_insufficient_funds_as_422_with_the_contract_body`, `::test_renders_the_message_of_the_denial_unchanged`, `::test_every_denial_code_renders_a_valid_contract_error_without_details`, `::test_denial_response_sets_no_retry_after_header`; API: `tests/api/test_bulk_payments_insufficient_funds.py::test_422_body_conforms_to_the_error_schema_without_details`, `::test_422_body_does_not_reveal_the_balance_or_the_total` (INV-12) |
+| FR-12 / architecture 6 step 5: the denial is stored under the key in the same transaction (JSON with `code` and `message`; read back as an equal `Denial`; only its own key) | `tests/integration/test_sql_unit_of_work_insufficient_funds.py::test_save_outcome_stores_a_denial_as_json_with_its_code_and_message`, `::test_a_saved_denial_is_read_back_as_an_equal_denial`, `::test_saving_a_denial_changes_only_its_own_key`, `::test_use_case_denies_100_dollars_and_1_cent_and_stores_only_the_denial`; API: stored outcome checked in `test_payer_without_enough_funds_gets_422_and_nothing_changes` |
+| **AC-9 (a)** an insufficient-funds denial of a multi-payment request leaves nothing from the request; **INV-7** | `tests/api/test_bulk_payments_insufficient_funds.py::test_payer_without_enough_funds_gets_422_and_nothing_changes` (multi-payment cases), `::test_after_a_denial_the_payer_can_still_pay_exactly_its_balance`; `tests/integration/test_sql_unit_of_work_insufficient_funds.py::test_use_case_denies_100_dollars_and_1_cent_and_stores_only_the_denial`, `::test_use_case_denial_releases_the_payer_for_an_affordable_request` |
+| **AC-9 (b) / INV-3 / NFR-3** a failure injected after partial writes inside `SqlUnitOfWork` rolls back everything (payments, ledger, balances) and the key is not consumed | `tests/integration/test_failed_bulk_payment_leaves_no_partial_writes.py::test_failure_after_payments_and_ledger_were_inserted_rolls_back_everything`, `::test_failure_after_the_accepted_outcome_was_saved_rolls_back_everything`, `::test_failure_after_a_denial_was_saved_leaves_the_key_free`, `::test_database_error_on_the_last_write_rolls_back_payments_ledger_and_key` |
+| **INV-1 / INV-9 / db-concurrency** the funds decision is made on the locked balance: parallel requests from one payer never overspend; denied ones write nothing; money conserved, firms reconcile (INV-5) | `tests/integration/test_sql_unit_of_work_insufficient_funds.py::test_concurrent_requests_never_spend_more_than_the_payer_balance` (5 parallel $30.00 from $100.00 -> 3 accepted, 2 denied; timeout 60 s, `future.result(timeout=30)`) |
+
+Out of scope for T-2 (own items): unknown firm, self-payment, balance limit denials and their
+precedence over insufficient funds (T-4); request validation and 400 bodies (T-3); replay of a
+stored denial and 409 (T-5); opposite-direction deadlock and timeouts (T-6); reconciliation script
+(T-7).

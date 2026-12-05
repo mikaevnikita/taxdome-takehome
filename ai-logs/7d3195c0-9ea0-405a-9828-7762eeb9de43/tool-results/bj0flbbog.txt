@@ -1,0 +1,1618 @@
+=== tests/conftest.py
+"""Shared fixtures: the real PostgreSQL test database, migrated from a clean state.
+
+Database layout (docs/architecture.md section 9): the tests use the separate database
+``firm_payments_test`` in the same server, reached through two URLs set in the ``dev`` container:
+
+- ``TEST_MIGRATIONS_DATABASE_URL`` - the database owner; runs migrations, seed and fixtures;
+- ``TEST_DATABASE_URL`` - the service account ``app`` with only the grants of migration ``0001``.
+
+Missing variables fail the requesting test with a clear message (never skip silently). As a
+safety guard, the owner URL must point at a database whose name ends with ``_test``, because the
+fixtures downgrade the schema to ``base`` (destroying all data) before upgrading to ``head``.
+
+Isolation:
+- ``migrated_database`` (session) downgrades to ``base`` and upgrades to ``head`` once per run;
+- ``clean_database`` (function) does the same again for tests that need an empty schema;
+- ``owner_conn`` / ``app_conn`` (function) yield a connection inside a transaction that is always
+  rolled back, so their writes never leak into other tests;
+- tests that must commit (other connections have to see the rows) create firms with random uuids,
+  as the architecture prescribes; the next session starts from a clean schema again.
+
+Data helpers:
+- ``create_firms`` (function) commits firms with random uuids and given balances;
+- ``seeded_sample_firms`` (function) resets the schema and loads ``scripts/seed_sample.sql``;
+- ``db_state`` (function) reads committed state as the owner (balances, row counts, stored keys,
+  reconciliation) for API and integration tests.
+"""
+
+import os
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+import psycopg
+import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import Connection, Engine, create_engine, make_url, text
+
+from firm_payments.domain.firm import Firm
+from firm_payments.domain.money import Money
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SAMPLE_SEED_FILE = REPO_ROOT / "scripts" / "seed_sample.sql"
+SAMPLE_FIRMS = (
+    Firm(id=1, uuid=UUID("3f1c9a2e-7b4d-4c1e-9a55-2d8e6f0b7c41"), balance=Money(5_000_000)),
+    Firm(id=2, uuid=UUID("8b2e4c71-0d3a-4f6e-b1c9-5a7d2e9f4c10"), balance=Money(50_000)),
+    Firm(id=3, uuid=UUID("e5f18b3c-2a9d-4c07-8e6b-1d4a7f9c3b25"), balance=Money(200_000)),
+)
+"""Pinecrest, Lopez and Nair as seeded by scripts/seed_sample.sql (docs/REQ.md)."""
+OWNER_URL_VARIABLE = "TEST_MIGRATIONS_DATABASE_URL"
+APP_URL_VARIABLE = "TEST_DATABASE_URL"
+MIGRATIONS_URL_VARIABLE = "MIGRATIONS_DATABASE_URL"  # read by migrations/env.py
+SESSION_TIMEOUTS = (
+    "SET LOCAL lock_timeout = '5s'",
+    "SET LOCAL statement_timeout = '10s'",
+)
+
+
+def _required_env(name: str) -> str:
+    """Return the environment variable ``name`` or fail the test with a clear message."""
+    value = os.environ.get(name, "").strip()
+    if not value:
+        pytest.fail(f"{name} is not set; run the tests inside Docker with `make test`.")
+    return value
+
+
+@pytest.fixture(scope="session")
+def owner_database_url() -> str:
+    """Owner URL of the test database; refuses any database not named ``*_test``."""
+    url = _required_env(OWNER_URL_VARIABLE)
+    database = make_url(url).database or ""
+    if not database.endswith("_test"):
+        pytest.fail(f"{OWNER_URL_VARIABLE} must point at a *_test database, got {database!r}.")
+    return url
+
+
+@pytest.fixture(scope="session")
+def app_database_url() -> str:
+    """Service-account (``app``) URL of the test database."""
+    return _required_env(APP_URL_VARIABLE)
+
+
+@pytest.fixture(scope="session")
+def alembic_config() -> Config:
+    """Alembic configuration from ``pyproject.toml`` (``[tool.alembic]``)."""
+    return Config(toml_file=str(REPO_ROOT / "pyproject.toml"))
+
+
+class Migrator:
+    """Runs Alembic commands with ``MIGRATIONS_DATABASE_URL`` pointing at the test database."""
+
+    def __init__(self, config: Config, owner_url: str) -> None:
+        """Remember the Alembic config and the owner URL of the test database."""
+        self._config = config
+        self._owner_url = owner_url
+
+    def upgrade(self, revision: str = "head") -> None:
+        """Upgrade the test database to ``revision``."""
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv(MIGRATIONS_URL_VARIABLE, self._owner_url)
+            command.upgrade(self._config, revision)
+
+    def downgrade(self, revision: str = "base") -> None:
+        """Downgrade the test database to ``revision`` (``base`` drops every table)."""
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv(MIGRATIONS_URL_VARIABLE, self._owner_url)
+            command.downgrade(self._config, revision)
+
+    def reset(self) -> None:
+        """Bring the schema to a clean ``head``: downgrade to ``base``, then upgrade."""
+        self.downgrade("base")
+        self.upgrade("head")
+
+
+@pytest.fixture(scope="session")
+def migrate(alembic_config: Config, owner_database_url: str) -> Migrator:
+    """Callable that runs ``upgrade``/``downgrade`` against the test database as the owner."""
+    return Migrator(alembic_config, owner_database_url)
+
+
+@pytest.fixture(scope="session")
+def owner_engine(owner_database_url: str) -> Iterator[Engine]:
+    """Engine connected as the database owner."""
+    engine = create_engine(owner_database_url)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture(scope="session")
+def app_engine(app_database_url: str) -> Iterator[Engine]:
+    """Engine connected as the service account ``app``."""
+    engine = create_engine(app_database_url)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture(scope="session")
+def migrated_database(migrate: Migrator, owner_engine: Engine, app_engine: Engine) -> None:
+    """Migrate the test database from a clean state once per session."""
+    # Idle pooled connections hold no locks, but release them anyway before DROP TABLE.
+    owner_engine.dispose()
+    app_engine.dispose()
+    migrate.reset()
+
+
+@pytest.fixture
+def clean_database(migrated_database: None, migrate: Migrator, owner_engine: Engine) -> None:
+    """Give the test an empty schema at ``head`` (drops every row written by earlier tests)."""
+    owner_engine.dispose()
+    migrate.reset()
+
+
+def _connection_in_rolled_back_transaction(engine: Engine) -> Iterator[Connection]:
+    """Yield a connection inside a transaction with timeouts; always roll it back."""
+    with engine.connect() as connection:
+        transaction = connection.begin()
+        for statement in SESSION_TIMEOUTS:
+            connection.execute(text(statement))
+        try:
+            yield connection
+        finally:
+            if transaction.is_active:
+                transaction.rollback()
+
+
+@pytest.fixture
+def create_firms(migrated_database: None, owner_engine: Engine) -> Callable[..., tuple[Firm, ...]]:
+    """Factory: commit firms with the given balances (cents) and random uuids as the owner.
+
+    ``opening_balance_cents`` equals the balance, so the database stays reconcilable. Returns
+    the firms in argument order as domain ``Firm`` values (ids assigned by the database).
+    """
+
+    def create(*balances_cents: int) -> tuple[Firm, ...]:
+        firms: list[Firm] = []
+        with owner_engine.begin() as conn:
+            for number, cents in enumerate(balances_cents):
+                firm_uuid = uuid4()
+                firm_id = conn.execute(
+                    text(
+                        "INSERT INTO firms (name, balance_cents, uuid, opening_balance_cents) "
+                        "VALUES (:name, :cents, :uuid, :cents) RETURNING id"
+                    ),
+                    {"name": f"Test firm {number}", "cents": cents, "uuid": firm_uuid},
+                ).scalar_one()
+                firms.append(Firm(id=int(firm_id), uuid=firm_uuid, balance=Money(cents)))
+        return tuple(firms)
+
+    return create
+
+
+@pytest.fixture
+def seeded_sample_firms(clean_database: None, owner_database_url: str) -> tuple[Firm, ...]:
+    """An empty schema loaded with ``scripts/seed_sample.sql`` exactly like ``make seed``.
+
+    Returns Pinecrest ($50,000.00), Lopez ($500.00) and Nair ($2,000.00) of docs/REQ.md.
+    """
+    dsn = make_url(owner_database_url).set(drivername="postgresql")
+    with psycopg.connect(dsn.render_as_string(hide_password=False), autocommit=True) as conn:
+        conn.execute(SAMPLE_SEED_FILE.read_bytes())
+    return SAMPLE_FIRMS
+
+
+@pytest.fixture
+def owner_conn(migrated_database: None, owner_engine: Engine) -> Iterator[Connection]:
+    """Owner connection in a transaction that is rolled back after the test."""
+    yield from _connection_in_rolled_back_transaction(owner_engine)
+
+
+@pytest.fixture
+def app_conn(migrated_database: None, app_engine: Engine) -> Iterator[Connection]:
+    """Service-account connection in a transaction that is rolled back after the test."""
+    yield from _connection_in_rolled_back_transaction(app_engine)
+
+
+WRITTEN_TABLES = ("firms", "idempotency_keys", "bulk_payments", "payments", "ledger_entries")
+"""Every table a bulk payment request may write (``firms`` through balance changes)."""
+
+
+class DbState:
+    """Reads of committed database state, shared by the API and integration tests.
+
+    Every method opens its own connection on the given engine (the owner in ``db_state``), so it
+    sees committed rows only. Statements use bound parameters; table names come from the fixed
+    ``WRITTEN_TABLES`` tuple, never from input.
+    """
+
+    def __init__(self, engine: Engine) -> None:
+        """Remember the engine used for every read."""
+        self._engine = engine
+
+    def balances(self, *firms: Firm) -> list[int]:
+        """Committed balances (cents) of ``firms`` in argument order."""
+        with self._engine.connect() as conn:
+            rows = conn.execute(
+                text("SELECT id, balance_cents FROM firms WHERE id = ANY(:ids)"),
+                {"ids": [firm.id for firm in firms]},
+            ).tuples()
+            by_id = {int(firm_id): int(cents) for firm_id, cents in rows}
+        return [by_id[firm.id] for firm in firms]
+
+    def table_counts(self) -> dict[str, int]:
+        """Row counts of every table the endpoint may write, ``firms`` included."""
+        with self._engine.connect() as conn:
+            return {
+                table: int(conn.execute(text(f"SELECT count(*) FROM {table}")).scalar_one())  # noqa: S608
+                for table in WRITTEN_TABLES
+            }
+
+    def rows_written_for(self, *firms: Firm) -> tuple[int, int, int]:
+        """Counts of bulk payments (by payer), payments and ledger entries touching ``firms``."""
+        ids = [firm.id for firm in firms]
+        with self._engine.connect() as conn:
+            bulk = conn.execute(
+                text("SELECT count(*) FROM bulk_payments WHERE payer_firm_id = ANY(:ids)"),
+                {"ids": ids},
+            ).scalar_one()
+            payments = conn.execute(
+                text(
+                    "SELECT count(*) FROM payments "
+                    "WHERE payer_firm_id = ANY(:ids) OR payee_firm_id = ANY(:ids)"
+                ),
+                {"ids": ids},
+            ).scalar_one()
+            entries = conn.execute(
+                text("SELECT count(*) FROM ledger_entries WHERE firm_id = ANY(:ids)"),
+                {"ids": ids},
+            ).scalar_one()
+        return int(bulk), int(payments), int(entries)
+
+    def unreconciled_firms(self, *firms: Firm) -> list[tuple[int, int, int]]:
+        """Firms among ``firms`` whose balance != opening + sum(entries): ``(id, balance,
+        derived)``; an empty list means every given firm reconciles."""
+        with self._engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT f.id, f.balance_cents, "
+                    "       f.opening_balance_cents + COALESCE(SUM(l.amount_cents), 0) "
+                    "FROM firms f LEFT JOIN ledger_entries l ON l.firm_id = f.id "
+                    "WHERE f.id = ANY(:ids) "
+                    "GROUP BY f.id, f.balance_cents, f.opening_balance_cents "
+                    "HAVING f.balance_cents <> "
+                    "       f.opening_balance_cents + COALESCE(SUM(l.amount_cents), 0)"
+                ),
+                {"ids": [firm.id for firm in firms]},
+            ).tuples()
+            return [(int(i), int(b), int(d)) for i, b, d in rows]
+
+    def stored_key(self, key: str) -> list[tuple[str, Any]]:
+        """``(request_hash, outcome JSON or None)`` stored for ``key`` (0 or 1 rows)."""
+        with self._engine.connect() as conn:
+            rows = conn.execute(
+                text("SELECT request_hash, outcome FROM idempotency_keys WHERE key = :k"),
+                {"k": key},
+            ).tuples()
+            return [(str(stored_hash), outcome) for stored_hash, outcome in rows]
+
+    def bulk_payment_count(self, key: str) -> int:
+        """Number of bulk payments stored under the idempotency ``key`` (0 or 1)."""
+        with self._engine.connect() as conn:
+            return int(
+                conn.execute(
+                    text("SELECT count(*) FROM bulk_payments WHERE idempotency_key = :k"),
+                    {"k": key},
+                ).scalar_one()
+            )
+
+
+@pytest.fixture
+def db_state(migrated_database: None, owner_engine: Engine) -> DbState:
+    """Committed-state reads (``DbState``) as the database owner."""
+    return DbState(owner_engine)
+=== tests/unit/conftest.py
+"""Fixtures shared by the unit tests.
+
+``fake_use_case`` builds ``MakeBulkPayment`` over a fake unit of work: the database port is the
+boundary that unit tests may replace (CLAUDE.md section 3). The fake records outcomes, not call
+order: what was locked, which balances were set, which transfers were written, which outcome was
+saved under which key, and how many commits happened. Tests assert those results.
+
+Test modules cannot import each other (``--import-mode=importlib``), so the recorder type is
+imported for annotations only, under ``TYPE_CHECKING``.
+"""
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from types import TracebackType
+from typing import Self
+from uuid import UUID
+
+import pytest
+
+from firm_payments.application.dto import (
+    BulkPaymentResult,
+    CreatedPayment,
+    Outcome,
+    StoredOutcome,
+)
+from firm_payments.application.make_bulk_payment import MakeBulkPayment
+from firm_payments.domain.firm import Firm
+from firm_payments.domain.transfer import TransferPlan
+
+FAKE_BULK_PAYMENT_ID = UUID("0b6f3c1e-5d2a-4f8b-9c71-2e4d6a8f1b30")
+FAKE_CREATED_AT = datetime(2026, 12, 4, 10, 15, 30, 123456, tzinfo=UTC)
+FIRST_FAKE_PAYMENT_ID = 41
+
+
+@dataclass
+class Recorded:
+    """What the use case did through the fake ports, across every unit of work it opened."""
+
+    claimed: list[tuple[str, str]] = field(default_factory=list)
+    locked: list[frozenset[UUID]] = field(default_factory=list)
+    balances_set: list[tuple[tuple[int, int], ...]] = field(default_factory=list)
+    transfers: list[tuple[TransferPlan, str]] = field(default_factory=list)
+    saved: dict[str, Outcome] = field(default_factory=dict)
+    commits: int = 0
+
+
+def fake_result(plan: TransferPlan) -> BulkPaymentResult:
+    """The result the fake transfer port returns for ``plan``: fixed id and time, payment ids
+    41, 42, ... in request order."""
+    return BulkPaymentResult(
+        bulk_payment_id=FAKE_BULK_PAYMENT_ID,
+        payer_uuid=plan.payer.uuid,
+        total=plan.total,
+        payments=tuple(
+            CreatedPayment(FIRST_FAKE_PAYMENT_ID + index, o.payee_uuid, o.amount, o.description)
+            for index, o in enumerate(plan.orders)
+        ),
+        created_at=FAKE_CREATED_AT,
+    )
+
+
+class _FakeIdempotency:
+    """Keys in ``stored`` already exist (``claim`` returns False, ``get`` returns what they
+    hold); every other key is new (``claim`` returns True). ``claim`` records every call; saved
+    outcomes go to ``Recorded.saved``."""
+
+    def __init__(self, recorded: Recorded, stored: Mapping[str, StoredOutcome]) -> None:
+        self._recorded = recorded
+        self._stored = stored
+
+    def claim(self, key: str, request_hash: str) -> bool:
+        self._recorded.claimed.append((key, request_hash))
+        return key not in self._stored
+
+    def get(self, key: str) -> StoredOutcome:
+        if key not in self._stored:
+            raise AssertionError(f"get({key!r}) must not be called for a newly claimed key")
+        return self._stored[key]
+
+    def save_outcome(self, key: str, outcome: Outcome) -> None:
+        self._recorded.saved[key] = outcome
+
+
+class _FakeFirms:
+    """Returns the existing firms among the requested uuids, by ascending id."""
+
+    def __init__(self, recorded: Recorded, firms: tuple[Firm, ...]) -> None:
+        self._recorded = recorded
+        self._firms = firms
+
+    def lock_by_uuids(self, uuids: frozenset[UUID]) -> Mapping[UUID, Firm]:
+        self._recorded.locked.append(uuids)
+        return {f.uuid: f for f in sorted(self._firms, key=lambda f: f.id) if f.uuid in uuids}
+
+    def set_balances(self, new_balances: tuple[tuple[int, int], ...]) -> None:
+        self._recorded.balances_set.append(new_balances)
+
+
+class _FakeTransfers:
+    """Records the written plan and returns ``fake_result``; raises ``failure`` when given."""
+
+    def __init__(self, recorded: Recorded, failure: Exception | None) -> None:
+        self._recorded = recorded
+        self._failure = failure
+
+    def add(self, plan: TransferPlan, idempotency_key: str) -> BulkPaymentResult:
+        if self._failure is not None:
+            raise self._failure
+        self._recorded.transfers.append((plan, idempotency_key))
+        return fake_result(plan)
+
+
+class _FakeUnitOfWork:
+    """Unit of work over the fake ports; ``commit`` counts in ``Recorded.commits``."""
+
+    def __init__(
+        self,
+        recorded: Recorded,
+        firms: tuple[Firm, ...],
+        failure: Exception | None,
+        stored: Mapping[str, StoredOutcome],
+    ) -> None:
+        self._recorded = recorded
+        self.firms = _FakeFirms(recorded, firms)
+        self.transfers = _FakeTransfers(recorded, failure)
+        self.idempotency = _FakeIdempotency(recorded, stored)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        return None
+
+    def commit(self) -> None:
+        self._recorded.commits += 1
+
+
+FakeUseCase = Callable[..., tuple[MakeBulkPayment, Recorded]]
+"""``fake_use_case(*existing_firms, failure=None, stored=None) -> (use case, Recorded)``."""
+
+
+@pytest.fixture
+def fake_use_case() -> FakeUseCase:
+    """Factory: ``MakeBulkPayment`` over fake ports where ``existing_firms`` exist.
+
+    ``failure`` (optional) is raised by the transfer port instead of writing. ``stored``
+    (optional) maps idempotency keys that already exist to what they hold (T-5 replay and
+    conflict).
+    """
+
+    def build(
+        *existing_firms: Firm,
+        failure: Exception | None = None,
+        stored: Mapping[str, StoredOutcome] | None = None,
+    ) -> tuple[MakeBulkPayment, Recorded]:
+        recorded = Recorded()
+        keys = {} if stored is None else stored
+        use_case = MakeBulkPayment(lambda: _FakeUnitOfWork(recorded, existing_firms, failure, keys))
+        return use_case, recorded
+
+    return build
+=== tests/unit/test_settings.py
+"""T-8: settings from the environment fail fast and never leak values (AC-16, NFR-8).
+
+``Settings.from_env(environ)`` (docs/architecture.md section 8):
+
+- ``DATABASE_URL`` is required, no default; missing, empty or whitespace only -> ``ConfigError``
+  whose message names the variable;
+- ``DB_POOL_SIZE``: positive integer, default 10; ``LOG_LEVEL``: DEBUG, INFO, WARNING or ERROR,
+  default INFO; any other value -> ``ConfigError`` naming the variable (never silently ignored);
+- an error message never contains the value itself (it may be a secret).
+
+``create_app`` (the Uvicorn factory) refuses to start without ``DATABASE_URL``, and
+``configure_logging`` sends ``firm_payments`` logs at the configured level to stderr in
+``LOG_FORMAT``.
+"""
+
+import logging
+import re
+from collections.abc import Iterator
+
+import pytest
+
+from firm_payments.infrastructure.config import ConfigError, Settings
+from firm_payments.main import configure_logging, create_app
+
+URL = "postgresql+psycopg://app:Zq9SecretPassword@db:5432/firm_payments"
+"""A database URL with a recognisable password that must never appear in an error."""
+
+
+# --- valid environments ---------------------------------------------------------------------
+
+
+def test_only_database_url_given_uses_the_documented_defaults() -> None:
+    """AC-16 / architecture 8: optional settings default to pool size 10 and level INFO."""
+    assert Settings.from_env({"DATABASE_URL": URL}) == Settings(URL, 10, "INFO")
+
+
+@pytest.mark.parametrize(
+    ("pool_size", "log_level", "expected"),
+    [
+        pytest.param("1", "DEBUG", Settings(URL, 1, "DEBUG"), id="smallest pool, DEBUG"),
+        pytest.param("25", "WARNING", Settings(URL, 25, "WARNING"), id="25, WARNING"),
+        pytest.param("10", "ERROR", Settings(URL, 10, "ERROR"), id="10, ERROR"),
+        pytest.param("3", "INFO", Settings(URL, 3, "INFO"), id="3, INFO"),
+    ],
+)
+def test_explicit_optional_settings_are_used(
+    pool_size: str, log_level: str, expected: Settings
+) -> None:
+    """Architecture 8: valid ``DB_POOL_SIZE`` and ``LOG_LEVEL`` values are taken as given."""
+    environ = {"DATABASE_URL": URL, "DB_POOL_SIZE": pool_size, "LOG_LEVEL": log_level}
+
+    assert Settings.from_env(environ) == expected
+
+
+def test_unrelated_variables_are_ignored() -> None:
+    """Architecture 8: only the documented variables are read."""
+    environ = {"DATABASE_URL": URL, "PATH": "/usr/bin", "LOG_FORMAT": "x"}
+
+    assert Settings.from_env(environ) == Settings(URL, 10, "INFO")
+
+
+# --- invalid environments -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "environ",
+    [
+        pytest.param({}, id="missing"),
+        pytest.param({"DATABASE_URL": ""}, id="empty"),
+        pytest.param({"DATABASE_URL": "   \t"}, id="whitespace only"),
+        pytest.param({"DB_POOL_SIZE": "5", "LOG_LEVEL": "INFO"}, id="missing, others set"),
+    ],
+)
+def test_missing_or_blank_database_url_fails_naming_the_variable(environ: dict[str, str]) -> None:
+    """AC-16 / NFR-8: no usable ``DATABASE_URL`` -> ``ConfigError`` naming it."""
+    with pytest.raises(ConfigError, match="DATABASE_URL"):
+        Settings.from_env(environ)
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        pytest.param("DB_POOL_SIZE", "0", id="pool size zero"),
+        pytest.param("DB_POOL_SIZE", "-1", id="pool size negative"),
+        pytest.param("DB_POOL_SIZE", "abc", id="pool size not a number"),
+        pytest.param("DB_POOL_SIZE", "1.5", id="pool size not an integer"),
+        pytest.param("LOG_LEVEL", "TRACE", id="unknown level"),
+        pytest.param("LOG_LEVEL", "CRITICAL", id="level not in the allowed list"),
+    ],
+)
+def test_invalid_optional_value_fails_naming_the_variable_but_not_the_value(
+    variable: str, value: str
+) -> None:
+    """Architecture 8: an invalid optional value is an error naming the variable; the message
+    does not repeat the value or the database URL."""
+    environ = {"DATABASE_URL": URL, variable: value}
+
+    with pytest.raises(ConfigError, match=re.escape(variable)) as raised:
+        Settings.from_env(environ)
+
+    message = str(raised.value)
+    assert "Zq9SecretPassword" not in message
+    assert URL not in message
+    if len(value) >= 3:  # short values like "0" may occur in any fixed text
+        assert value not in message
+
+
+# --- the Uvicorn factory refuses to start ---------------------------------------------------
+
+
+def test_service_refuses_to_start_without_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AC-16 / NFR-8: ``create_app`` reads ``os.environ``; without ``DATABASE_URL`` it raises
+    ``ConfigError`` naming the variable instead of building an application."""
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+
+    with pytest.raises(ConfigError, match="DATABASE_URL"):
+        create_app()
+
+
+# --- logging configuration ------------------------------------------------------------------
+
+
+@pytest.fixture
+def restored_logging() -> Iterator[None]:
+    """Restore handlers, level and propagation of the ``firm_payments`` and root loggers."""
+    loggers = [logging.getLogger("firm_payments"), logging.getLogger()]
+    saved = [(lg, list(lg.handlers), lg.level, lg.propagate) for lg in loggers]
+    yield
+    for lg, handlers, level, propagate in saved:
+        for handler in lg.handlers:
+            if handler not in handlers:
+                lg.removeHandler(handler)
+        for handler in handlers:
+            if handler not in lg.handlers:
+                lg.addHandler(handler)
+        lg.setLevel(level)
+        lg.propagate = propagate
+
+
+def test_service_logs_at_the_configured_level_and_above_to_stderr_in_the_log_format(
+    restored_logging: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """NFR-8 / architecture 7: with ``LOG_LEVEL=WARNING`` an INFO line of the service is
+    suppressed and a WARNING line reaches stderr as ``<time> WARNING <logger> <message>``."""
+    # Given logging configured at WARNING
+    configure_logging("WARNING")
+    service_logger = logging.getLogger("firm_payments.requests")
+
+    # When the service logs below and at that level
+    service_logger.info("below-threshold-line")
+    service_logger.warning("at-threshold-line")
+
+    # Then only the WARNING line is written to stderr, in the documented format
+    output = capsys.readouterr()
+    assert "below-threshold-line" not in output.err + output.out
+    lines = [line for line in output.err.splitlines() if "at-threshold-line" in line]
+    assert len(lines) == 1
+    assert re.fullmatch(
+        r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} WARNING firm_payments\.requests "
+        r"at-threshold-line",
+        lines[0],
+    )
+=== tests/unit/test_make_bulk_payment_replay.py
+"""T-5: the use case on a key that already exists (AC-14, AC-14a, FR-12, INV-8).
+
+Over the fake ports of ``tests/unit/conftest.py`` (``fake_use_case(..., stored=...)``): the key
+is already taken, so ``claim`` returns ``False`` and ``get`` returns what the key holds.
+
+- same request hash -> the stored outcome (a 201 result or a 422 denial) is returned as is; no
+  firm is locked, no balance set, no transfer written, no outcome saved (architecture 4);
+- another request hash -> ``IdempotencyConflict``; nothing is locked, written or saved.
+
+The replayed outcome is the stored one even when the current balances would decide otherwise:
+the fake firms are set up so that a fresh decision would differ from the stored outcome.
+"""
+
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING
+from uuid import UUID
+
+import pytest
+
+from firm_payments.application.dto import (
+    BulkPaymentResult,
+    CreatedPayment,
+    Denial,
+    MakeBulkPaymentCommand,
+    Outcome,
+    StoredOutcome,
+)
+from firm_payments.application.make_bulk_payment import IdempotencyConflict, request_hash
+from firm_payments.domain.firm import Firm
+from firm_payments.domain.money import Money
+from firm_payments.domain.transfer import PaymentOrder
+
+if TYPE_CHECKING:
+    from tests.unit.conftest import FakeUseCase, Recorded
+
+KEY = "replayed-key-1"
+PAYER = Firm(7, UUID("00000000-0000-4000-8000-000000000007"), Money(10_000))
+PAYEE = Firm(3, UUID("00000000-0000-4000-8000-000000000003"), Money(0))
+COMMAND = MakeBulkPaymentCommand(
+    idempotency_key=KEY,
+    payer_uuid=PAYER.uuid,
+    orders=(PaymentOrder(PAYEE.uuid, Money(2_500), "Referral fee"),),
+)
+OTHER_COMMAND = MakeBulkPaymentCommand(
+    idempotency_key=KEY,
+    payer_uuid=PAYER.uuid,
+    orders=(PaymentOrder(PAYEE.uuid, Money(2_501), "Referral fee"),),
+)
+STORED_RESULT = BulkPaymentResult(
+    bulk_payment_id=UUID("5a0d8e2c-1f3b-4c6d-9e7f-0a1b2c3d4e5f"),
+    payer_uuid=PAYER.uuid,
+    total=Money(2_500),
+    payments=(CreatedPayment(901, PAYEE.uuid, Money(2_500), "Referral fee"),),
+    created_at=datetime(2026, 12, 1, 8, 0, 0, 5, tzinfo=UTC),
+)
+"""A result stored by the first request (ids and time differ from anything the fake writes)."""
+INSUFFICIENT_FUNDS = Denial(
+    "insufficient_funds",
+    "The paying firm does not have enough funds for all payments in the request.",
+)
+
+
+def assert_nothing_done_but_the_claim(recorded: "Recorded") -> None:
+    """Only the claim of ``KEY`` happened: no lock, balance, transfer or saved outcome."""
+    assert [key for key, _ in recorded.claimed] == [KEY]
+    assert recorded.locked == []
+    assert recorded.balances_set == []
+    assert recorded.transfers == []
+    assert recorded.saved == {}
+
+
+@pytest.mark.parametrize(
+    "stored_outcome",
+    [
+        pytest.param(STORED_RESULT, id="stored 201 result"),
+        pytest.param(INSUFFICIENT_FUNDS, id="stored 422 denial although the payer can pay now"),
+    ],
+)
+def test_same_key_and_same_request_returns_the_stored_outcome_and_writes_nothing(
+    fake_use_case: "FakeUseCase", stored_outcome: Outcome
+) -> None:
+    """AC-14 / FR-12 / INV-8: a replay returns exactly the first outcome and moves no money."""
+    # Given the key already holds the outcome of the same request
+    use_case, recorded = fake_use_case(
+        PAYER,
+        PAYEE,
+        stored={KEY: StoredOutcome(request_hash=request_hash(COMMAND), outcome=stored_outcome)},
+    )
+
+    # When the same request is executed again
+    outcome = use_case.execute(COMMAND)
+
+    # Then the stored outcome is returned unchanged and nothing else happens
+    assert outcome == stored_outcome
+    assert recorded.claimed == [(KEY, request_hash(COMMAND))]
+    assert_nothing_done_but_the_claim(recorded)
+
+
+@pytest.mark.parametrize(
+    "stored_outcome",
+    [
+        pytest.param(STORED_RESULT, id="key holds a 201 result"),
+        pytest.param(INSUFFICIENT_FUNDS, id="key holds a 422 denial"),
+    ],
+)
+def test_same_key_with_another_request_raises_a_conflict_and_writes_nothing(
+    fake_use_case: "FakeUseCase", stored_outcome: Outcome
+) -> None:
+    """AC-14a / FR-12: the key reused with a different request -> ``IdempotencyConflict``;
+    nothing is locked, written or saved."""
+    # Given the key holds the outcome of a request that differs by one cent
+    use_case, recorded = fake_use_case(
+        PAYER,
+        PAYEE,
+        stored={
+            KEY: StoredOutcome(request_hash=request_hash(OTHER_COMMAND), outcome=stored_outcome)
+        },
+    )
+
+    # When this request is executed with that key, Then it is a conflict
+    with pytest.raises(IdempotencyConflict):
+        use_case.execute(COMMAND)
+
+    # And nothing but the claim attempt happened
+    assert_nothing_done_but_the_claim(recorded)
+=== tests/api/conftest.py
+"""Fixtures shared by the API tests (``POST /v1/bulk-payments`` through FastAPI's ``TestClient``).
+
+- ``api`` / ``tolerant_api``: an ``Api`` object around the service as wired by ``build_app`` on
+  the real test database (service account ``app``), lifespan running. It bundles the request
+  helpers (``new_key``, ``body``, ``post``), committed-state reads (``db``, a ``DbState``) and
+  the shared contract checks (``assert_denied`` for 422, ``assert_invalid_request`` for 400).
+  The tolerant one is created with ``raise_server_exceptions=False`` so a 500 is a response;
+- ``client_for(app)`` and ``post(client, ...)``: a tolerant ``TestClient`` around any
+  application (``build_http_app`` with test doubles at the port boundary) and the POST helper
+  for it.
+
+Test modules cannot import each other (``--import-mode=importlib``), so helpers are fixtures.
+Modules import ``Api``, the aliases below and ``TestClient`` for annotations only, under
+``TYPE_CHECKING``.
+
+Starlette 1.x warns once, at import, that its ``TestClient`` prefers ``httpx2`` over the
+approved ``httpx``. Only that warning, only during this import, is ignored; any other warning
+still fails the run.
+"""
+
+import json
+import warnings
+from collections.abc import Callable, Iterator
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from starlette.exceptions import StarletteDeprecationWarning
+
+from firm_payments.domain.firm import Firm
+from firm_payments.infrastructure.config import Settings
+from firm_payments.interface.schemas import ErrorResponse
+from firm_payments.main import build_app
+
+if TYPE_CHECKING:
+    from tests.conftest import DbState
+
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", StarletteDeprecationWarning)
+    from fastapi.testclient import TestClient
+
+ENDPOINT = "/v1/bulk-payments"
+JSON = "application/json"
+INVALID_MESSAGE = "The request is invalid."
+DENIAL_BODIES: dict[str, dict[str, dict[str, str]]] = {
+    "unknown_firm": {
+        "error": {
+            "code": "unknown_firm",
+            "message": "The paying firm or a receiving firm does not exist.",
+        }
+    },
+    "self_payment": {"error": {"code": "self_payment", "message": "A firm cannot pay itself."}},
+    "insufficient_funds": {
+        "error": {
+            "code": "insufficient_funds",
+            "message": (
+                "The paying firm does not have enough funds for all payments in the request."
+            ),
+        }
+    },
+    "balance_limit_exceeded": {
+        "error": {
+            "code": "balance_limit_exceeded",
+            "message": "A receiving firm's balance would exceed the allowed limit.",
+        }
+    },
+}
+"""The exact 422 bodies per denial code (contract ``Error`` without ``details``)."""
+
+ClientFor = Callable[[FastAPI], TestClient]
+"""``client_for(app)``: a ``TestClient`` with ``raise_server_exceptions=False``."""
+Post = Callable[..., httpx.Response]
+"""``post(client, body: dict | bytes, key: str | bytes | None, content_type=JSON)``."""
+
+
+def _service(app_database_url: str) -> FastAPI:
+    """The application exactly as the composition root wires it, on the test database."""
+    return build_app(Settings(database_url=app_database_url, db_pool_size=2, log_level="INFO"))
+
+
+def _post(
+    client: TestClient,
+    body: dict[str, Any] | bytes,
+    key: str | bytes | None,
+    content_type: str | None = JSON,
+) -> httpx.Response:
+    """POST ``body`` (a dict sent as JSON, or raw bytes) to the endpoint.
+
+    ``key`` goes into ``Idempotency-Key`` (omitted when ``None``; ``bytes`` are sent as raw
+    header bytes for non-ASCII input). ``content_type`` ``None`` sends no ``Content-Type``.
+    """
+    headers: dict[bytes, bytes] = {}
+    if content_type is not None:
+        headers[b"Content-Type"] = content_type.encode("ascii")
+    if key is not None:
+        headers[b"Idempotency-Key"] = key if isinstance(key, bytes) else key.encode("ascii")
+    content = body if isinstance(body, bytes) else json.dumps(body).encode()
+    response: httpx.Response = client.post(ENDPOINT, content=content, headers=headers)
+    return response
+
+
+def _uuid_of(firm: Firm | str) -> str:
+    """The uuid string of ``firm`` (a ``Firm`` or already a uuid string)."""
+    return str(firm.uuid) if isinstance(firm, Firm) else firm
+
+
+class Api:
+    """The running service plus the request helpers and contract checks the API tests share.
+
+    ``client`` is the ``TestClient``; ``db`` reads committed database state (``DbState``).
+    """
+
+    def __init__(self, client: TestClient, db: "DbState") -> None:
+        """Bind the helpers to ``client`` and ``db``."""
+        self.client = client
+        self.db = db
+
+    @staticmethod
+    def new_key() -> str:
+        """A fresh valid idempotency key (a UUID, as the contract suggests)."""
+        return str(uuid4())
+
+    def post(
+        self,
+        body: dict[str, Any] | bytes,
+        key: str | bytes | None,
+        content_type: str | None = JSON,
+    ) -> httpx.Response:
+        """POST ``body`` with ``key`` and ``content_type`` (see ``_post``)."""
+        return _post(self.client, body, key, content_type)
+
+    @staticmethod
+    def body(payer: Firm | str, *payments: tuple[str, Firm | str, str]) -> dict[str, Any]:
+        """A request body; ``payments`` are ``(amount, payee, description)``; firms or uuid
+        strings."""
+        return {
+            "payer_firm_uuid": _uuid_of(payer),
+            "payments": [
+                {"amount": amount, "payee_firm_uuid": _uuid_of(payee), "description": text}
+                for amount, payee, text in payments
+            ],
+        }
+
+    def assert_denied(
+        self,
+        response: httpx.Response,
+        code: str,
+        key: str,
+        before: dict[str, int],
+        *,
+        firms: tuple[Firm, ...],
+    ) -> None:
+        """The contract 422 for ``code`` and INV-7.
+
+        Status 422, ``application/json``, exactly ``DENIAL_BODIES[code]`` (``error.code`` and
+        ``error.message`` only, a valid ``ErrorResponse``), no ``Retry-After`` (a denial is
+        final for its key). ``firms`` keep the balances they were created with; the only new
+        row anywhere (``before`` = ``db.table_counts()``) is the key, which stores this denial.
+        """
+        assert response.status_code == 422, response.text
+        assert response.headers["content-type"] == "application/json"
+        body = response.json()
+        assert body == DENIAL_BODIES[code]
+        ErrorResponse.model_validate(body)
+        assert "retry-after" not in response.headers
+        assert self.db.balances(*firms) == [firm.balance.cents for firm in firms]
+        assert self.db.table_counts() == {
+            **before,
+            "idempotency_keys": before["idempotency_keys"] + 1,
+        }
+        [(_, outcome)] = self.db.stored_key(key)
+        assert outcome["code"] == code
+        assert outcome["message"] == DENIAL_BODIES[code]["error"]["message"]
+
+    @staticmethod
+    def assert_invalid_request(response: httpx.Response, expected_fields: list[str]) -> list[str]:
+        """The exact contract 400 body naming ``expected_fields`` in order; returns the issues.
+
+        Every detail has exactly ``field`` and a non-empty ``issue``; no traceback, library or
+        exception name appears in the response.
+        """
+        assert response.status_code == 400, response.text
+        assert response.headers["content-type"] == "application/json"
+        body = response.json()
+        assert set(body) == {"error"}
+        assert set(body["error"]) == {"code", "message", "details"}
+        assert body["error"]["code"] == "invalid_request"
+        assert body["error"]["message"] == INVALID_MESSAGE
+        details = body["error"]["details"]
+        assert isinstance(details, list)
+        for detail in details:
+            assert set(detail) == {"field", "issue"}
+            assert isinstance(detail["issue"], str)
+            assert detail["issue"].strip()
+        assert [detail["field"] for detail in details] == expected_fields
+        ErrorResponse.model_validate(body)
+        for leak in ("Traceback", "pydantic", "ValidationError", "InvalidAmount", 'File "'):
+            assert leak not in response.text
+        return [str(detail["issue"]) for detail in details]
+
+
+@pytest.fixture
+def api(migrated_database: None, app_database_url: str, db_state: "DbState") -> Iterator[Api]:
+    """The service as wired by ``build_app`` on the test database, lifespan running; server
+    exceptions propagate into the test.
+
+    Leaving the ``TestClient`` block shuts the app down; the app must then release its
+    connection pool (pytest turns unclosed psycopg connections into errors).
+    """
+    with TestClient(_service(app_database_url)) as client:
+        yield Api(client, db_state)
+
+
+@pytest.fixture
+def tolerant_api(
+    migrated_database: None, app_database_url: str, db_state: "DbState"
+) -> Iterator[Api]:
+    """Like ``api``, but a server error is returned as a 500 response instead of raised."""
+    with TestClient(_service(app_database_url), raise_server_exceptions=False) as client:
+        yield Api(client, db_state)
+
+
+@pytest.fixture
+def client_for() -> ClientFor:
+    """``client_for(app)``: a ``TestClient`` reading 500 responses instead of raising.
+
+    Starlette re-raises an exception after the catch-all handler produced the response, so
+    ``raise_server_exceptions=False`` is needed to read that response. Use it as a context
+    manager so the app's lifespan runs.
+    """
+
+    def build(app: FastAPI) -> TestClient:
+        return TestClient(app, raise_server_exceptions=False)
+
+    return build
+
+
+@pytest.fixture
+def post() -> Post:
+    """``post(client, body, key, content_type="application/json")`` for any client."""
+    return _post
+=== tests/api/test_bulk_payments_idempotency.py
+"""T-5: ``POST /v1/bulk-payments`` replays a used key and rejects a reused one (AC-14, AC-14a).
+
+The service is wired by ``build_app`` on the real test database (``api`` fixture). The use case
+behaviour (replay without writes, conflict, concurrency) is tested in
+``tests/unit/test_make_bulk_payment_replay.py`` and
+``tests/integration/test_idempotent_replay.py``; here one case per HTTP outcome proves the
+wiring and the contract:
+
+- a replayed 201 has the same status and the same body as the first response, also when the
+  body is formatted differently but parses to the same request (contract: "same (parsed) body");
+- a replayed 422 has the same status and body;
+- the key with another body -> 409 with exactly the contract ``Error`` body
+  (``idempotency_key_conflict``, fixed message, no ``details``); nothing changes.
+"""
+
+import json
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+import pytest
+
+from firm_payments.domain.firm import Firm
+from firm_payments.interface.schemas import ErrorResponse
+
+if TYPE_CHECKING:
+    from tests.api.conftest import Api
+
+pytestmark = pytest.mark.integration
+
+CreateFirms = Callable[..., tuple[Firm, ...]]
+CONFLICT_BODY = {
+    "error": {
+        "code": "idempotency_key_conflict",
+        "message": "This Idempotency-Key was already used with a different request.",
+    }
+}
+"""The exact 409 body (contract ``Error``, example of the 409 response)."""
+
+
+def reformatted(payer: Firm, payee: Firm) -> bytes:
+    """The body of ``api.body(payer, ("300", payee, "Fees"))`` written differently: amount
+    ``"300.00"``, upper-case uuids, keys in another order, extra whitespace."""
+    return json.dumps(
+        {
+            "payments": [
+                {
+                    "description": "Fees",
+                    "payee_firm_uuid": str(payee.uuid).upper(),
+                    "amount": "300.00",
+                }
+            ],
+            "payer_firm_uuid": str(payer.uuid).upper(),
+        },
+        indent=4,
+    ).encode()
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("same_bytes", [True, False], ids=["same body", "same parsed body"])
+def test_repeated_request_gets_the_first_201_body_again_and_money_moves_once(
+    same_bytes: bool, create_firms: CreateFirms, api: "Api"
+) -> None:
+    """AC-14 / FR-12 / architecture 7: the replay answers 201 with exactly the first body; the
+    balances and every table are as after the first request."""
+    # Given a request that was accepted
+    payer, payee = create_firms(50_000, 0)
+    key = api.new_key()
+    first = api.post(api.body(payer, ("300", payee, "Fees")), key)
+    assert first.status_code == 201, first.text
+    after_first = api.db.table_counts()
+
+    # When it is sent again with the same key (byte-identical or only formatted differently)
+    if same_bytes:
+        again = api.post(api.body(payer, ("300", payee, "Fees")), key)
+    else:
+        again = api.post(reformatted(payer, payee), key)
+
+    # Then the response is the first one
+    assert again.status_code == 201, again.text
+    assert again.headers["content-type"] == "application/json"
+    assert again.json() == first.json()
+    # And no money moved again and no row was added
+    assert api.db.balances(payer, payee) == [20_000, 30_000]
+    assert api.db.table_counts() == after_first
+
+
+@pytest.mark.timeout(60)
+def test_repeated_denied_request_gets_the_same_422_body_and_nothing_changes(
+    create_firms: CreateFirms, api: "Api"
+) -> None:
+    """AC-14 / FR-12: a stored denial is replayed with the same status and body."""
+    # Given a request denied for insufficient funds
+    payer, payee = create_firms(100, 0)
+    key = api.new_key()
+    body = api.body(payer, ("1.01", payee, "Too much"))
+    first = api.post(body, key)
+    assert first.status_code == 422, first.text
+    after_first = api.db.table_counts()
+
+    # When it is sent again with the same key
+    again = api.post(body, key)
+
+    # Then the same 422 body comes back and nothing changes
+    assert again.status_code == 422, again.text
+    assert again.headers["content-type"] == "application/json"
+    assert again.json() == first.json()
+    assert "retry-after" not in again.headers
+    assert api.db.balances(payer, payee) == [100, 0]
+    assert api.db.table_counts() == after_first
+
+
+@pytest.mark.timeout(60)
+def test_key_reused_with_another_body_gets_409_and_nothing_changes(
+    create_firms: CreateFirms, api: "Api"
+) -> None:
+    """AC-14a / FR-11 / FR-12: 409 with exactly the contract body; no balance, row or stored
+    key changes; the original body still gets its 201 back."""
+    # Given a key used by an accepted request
+    payer, payee = create_firms(50_000, 0)
+    key = api.new_key()
+    original = api.body(payer, ("300", payee, "Fees"))
+    first = api.post(original, key)
+    assert first.status_code == 201, first.text
+    after_first = api.db.table_counts()
+    stored = api.db.stored_key(key)
+
+    # When another body is sent with that key
+    conflict = api.post(api.body(payer, ("300.01", payee, "Fees")), key)
+
+    # Then the answer is exactly the contract's 409
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.headers["content-type"] == "application/json"
+    assert conflict.json() == CONFLICT_BODY
+    ErrorResponse.model_validate(conflict.json())
+    # And nothing changed
+    assert api.db.balances(payer, payee) == [20_000, 30_000]
+    assert api.db.table_counts() == after_first
+    assert api.db.stored_key(key) == stored
+    # And the original body still replays its result
+    replay = api.post(original, key)
+    assert replay.status_code == 201
+    assert replay.json() == first.json()
+=== tests/api/test_health.py
+"""T-8: ``GET /health`` and the Uvicorn factory (AC-16, NFR-8; api/openapi.yaml ``health``).
+
+- database reachable -> 200 ``{"status": "ok"}`` (contract ``Health``);
+- database not reachable -> 503 ``{"error": {"code": "service_busy", "message": "The database
+  is not reachable."}}`` (contract ``Error``, example of the 503 response);
+- ``create_app`` with ``DATABASE_URL`` set builds a service whose health check reaches the real
+  test database (the refusal without ``DATABASE_URL`` is in ``tests/unit/test_settings.py``).
+
+The database check itself (``check_database``) is tested against the real database in
+``tests/integration/test_check_database.py``; here it is a callable passed to
+``build_http_app``.
+"""
+
+import logging
+from collections.abc import Callable, Iterator
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from fastapi import FastAPI
+
+from firm_payments.application.make_bulk_payment import MakeBulkPayment
+from firm_payments.interface.routes import build_http_app
+from firm_payments.interface.schemas import ErrorResponse, HealthResponse
+from firm_payments.main import create_app
+
+if TYPE_CHECKING:
+    from tests.api.conftest import ClientFor
+
+UNREACHABLE_BODY = {"error": {"code": "service_busy", "message": "The database is not reachable."}}
+
+
+def never_used_unit_of_work() -> None:
+    """The health check never opens a unit of work."""
+    raise AssertionError("GET /health must not run the use case")
+
+
+def app_with(uow_factory: "Callable[[], Any]", database_reachable: bool = True) -> FastAPI:
+    """The HTTP application around ``MakeBulkPayment(uow_factory)``; ``GET /health`` reports
+    ``database_reachable``."""
+    return build_http_app(MakeBulkPayment(uow_factory), lambda: database_reachable, lambda: None)
+
+
+@pytest.mark.timeout(30)
+def test_health_answers_200_ok_when_the_database_is_reachable(client_for: "ClientFor") -> None:
+    """NFR-8 / contract ``health`` 200: exactly ``{"status": "ok"}`` as JSON."""
+    app = app_with(never_used_unit_of_work)
+
+    with client_for(app) as client:
+        response = client.get("/health")
+
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"] == "application/json"
+    assert response.json() == {"status": "ok"}
+    HealthResponse.model_validate(response.json())
+
+
+@pytest.mark.timeout(30)
+def test_health_answers_503_service_busy_when_the_database_is_not_reachable(
+    client_for: "ClientFor",
+) -> None:
+    """NFR-8 / contract ``health`` 503: exactly the contract ``Error`` body, no ``details``."""
+    app = app_with(never_used_unit_of_work, database_reachable=False)
+
+    with client_for(app) as client:
+        response = client.get("/health")
+
+    assert response.status_code == 503, response.text
+    assert response.headers["content-type"] == "application/json"
+    assert response.json() == UNREACHABLE_BODY
+    ErrorResponse.model_validate(response.json())
+
+
+@pytest.fixture
+def restored_logging() -> Iterator[None]:
+    """``create_app`` configures logging; restore the ``firm_payments`` and root loggers."""
+    loggers = [logging.getLogger("firm_payments"), logging.getLogger()]
+    saved = [(lg, list(lg.handlers), lg.level, lg.propagate) for lg in loggers]
+    yield
+    for lg, handlers, level, propagate in saved:
+        for handler in lg.handlers:
+            if handler not in handlers:
+                lg.removeHandler(handler)
+        for handler in handlers:
+            if handler not in lg.handlers:
+                lg.addHandler(handler)
+        lg.setLevel(level)
+        lg.propagate = propagate
+
+
+@pytest.mark.integration
+@pytest.mark.timeout(30)
+def test_service_built_from_the_environment_reaches_the_database(
+    migrated_database: None,
+    app_database_url: str,
+    restored_logging: None,
+    monkeypatch: pytest.MonkeyPatch,
+    client_for: "ClientFor",
+) -> None:
+    """AC-16 / NFR-8: ``create_app`` reads ``DATABASE_URL`` (and the optional settings) from
+    the environment and wires the real database check: ``GET /health`` -> 200."""
+    # Given the environment of a correctly configured instance
+    monkeypatch.setenv("DATABASE_URL", app_database_url)
+    monkeypatch.setenv("DB_POOL_SIZE", "2")
+    monkeypatch.setenv("LOG_LEVEL", "INFO")
+
+    # When the Uvicorn factory builds the service and its health is asked
+    with client_for(create_app()) as client:
+        response = client.get("/health")
+
+    # Then the database is reached
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "ok"}
+=== tests/api/test_request_logging.py
+"""T-8: one outcome log line per request, never the body (NFR-8, INV-12; architecture 7).
+
+The ``log_request`` middleware writes exactly one INFO record per request on the logger
+``firm_payments.requests`` with the attributes ``method``, ``path`` (no query string),
+``status`` (int), ``duration_ms`` (float), ``idempotency_key`` (the header only when it matches
+the contract pattern, else ``None``) and ``bulk_payment_id`` (the id of an accepted or replayed
+201, else ``None``); the values are also in the message. The request body and other headers
+are never logged. An exception escaping the route is logged with status 500.
+
+Records are captured with ``caplog``; the accepted, replayed and denied cases run on the real
+test database (``api``), the others on ``build_http_app`` with doubles at the port boundary.
+"""
+
+import logging
+from collections.abc import Callable
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, Self
+from uuid import uuid4
+
+import pytest
+from fastapi import FastAPI
+
+from firm_payments.application.make_bulk_payment import MakeBulkPayment
+from firm_payments.domain.firm import Firm
+from firm_payments.interface.routes import REQUEST_LOGGER_NAME, build_http_app
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from tests.api.conftest import Api, ClientFor, Post
+
+    CreateFirms = Callable[..., tuple[Firm, ...]]
+
+BODY_SENTINEL = "Zq9BodySentinel"
+"""Text placed in the request body; it must never reach the log."""
+HEADER_SENTINEL = "Zq9HeaderSentinel"
+"""Text placed in an ``Authorization`` header; it must never reach the log."""
+LOGGED_ATTRIBUTES = (
+    "method",
+    "path",
+    "status",
+    "duration_ms",
+    "idempotency_key",
+    "bulk_payment_id",
+)
+
+
+def the_request_record(caplog: pytest.LogCaptureFixture) -> logging.LogRecord:
+    """The one record of the request logger captured so far (fails unless exactly one)."""
+    records = [record for record in caplog.records if record.name == REQUEST_LOGGER_NAME]
+    assert len(records) == 1, [record.getMessage() for record in records]
+    return records[0]
+
+
+def logged(record: logging.LogRecord) -> dict[str, object]:
+    """The request attributes of ``record`` except the measured duration."""
+    return {name: getattr(record, name) for name in LOGGED_ATTRIBUTES if name != "duration_ms"}
+
+
+def assert_no_sentinel(record: logging.LogRecord) -> None:
+    """Neither the body nor the ``Authorization`` header reached the record."""
+    everything = record.getMessage() + repr(vars(record))
+    assert BODY_SENTINEL not in everything
+    assert HEADER_SENTINEL not in everything
+
+
+class ExplodingUnitOfWork:
+    """Fails as soon as the transaction would open."""
+
+    def __enter__(self) -> Self:
+        raise RuntimeError("injected failure")
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        return None
+
+
+def app_with(uow_factory: "Callable[[], Any]") -> FastAPI:
+    """The HTTP application around ``MakeBulkPayment(uow_factory)``; the database counts as
+    reachable for ``GET /health``."""
+    return build_http_app(MakeBulkPayment(uow_factory), lambda: True, lambda: None)
+
+
+@pytest.fixture
+def request_log(caplog: pytest.LogCaptureFixture) -> pytest.LogCaptureFixture:
+    """``caplog`` capturing the request logger at INFO."""
+    caplog.set_level(logging.INFO, logger=REQUEST_LOGGER_NAME)
+    return caplog
+
+
+@pytest.mark.integration
+@pytest.mark.timeout(60)
+def test_accepted_request_logs_one_line_with_its_key_and_bulk_payment_id_but_no_body(
+    create_firms: "CreateFirms", api: "Api", request_log: pytest.LogCaptureFixture
+) -> None:
+    """NFR-8 / INV-12: a 201 -> exactly one INFO record with method, path, status 201, a
+    duration, the key and the new bulk payment id; the body and other headers are not logged."""
+    # Given firms and a request whose description and Authorization header are sentinels
+    payer, payee = create_firms(10_000, 0)
+    key = api.new_key()
+    body = api.body(payer, ("10.00", payee, BODY_SENTINEL))
+    request_log.clear()
+
+    # When it is accepted
+    response = api.client.post(
+        "/v1/bulk-payments",
+        json=body,
+        headers={"Idempotency-Key": key, "Authorization": f"Bearer {HEADER_SENTINEL}"},
+    )
+    assert response.status_code == 201, response.text
+    bulk_payment_id = response.json()["bulk_payment_id"]
+
+    # Then one record describes the outcome
+    record = the_request_record(request_log)
+    assert record.levelno == logging.INFO
+    assert logged(record) == {
+        "method": "POST",
+        "path": "/v1/bulk-payments",
+        "status": 201,
+        "idempotency_key": key,
+        "bulk_payment_id": bulk_payment_id,
+    }
+    duration = getattr(record, "duration_ms")  # noqa: B009
+    assert isinstance(duration, float)
+    assert duration >= 0
+    # And the values are in the message, the body and the Authorization header are not
+    message = record.getMessage()
+    for value in ("POST", "/v1/bulk-payments", "201", key, bulk_payment_id):
+        assert value in message
+    assert_no_sentinel(record)
+
+
+@pytest.mark.integration
+@pytest.mark.timeout(60)
+def test_replayed_201_logs_the_original_bulk_payment_id(
+    create_firms: "CreateFirms", api: "Api", request_log: pytest.LogCaptureFixture
+) -> None:
+    """NFR-8 / AC-14: a replayed 201 is logged with the id of the bulk payment it replays."""
+    # Given an accepted request
+    payer, payee = create_firms(10_000, 0)
+    key = api.new_key()
+    body = api.body(payer, ("10.00", payee, "Fees"))
+    first = api.post(body, key)
+    assert first.status_code == 201, first.text
+    request_log.clear()
+
+    # When it is sent again with the same key
+    assert api.post(body, key).status_code == 201
+
+    # Then the replay is logged with the original id
+    record = the_request_record(request_log)
+    assert logged(record) == {
+        "method": "POST",
+        "path": "/v1/bulk-payments",
+        "status": 201,
+        "idempotency_key": key,
+        "bulk_payment_id": first.json()["bulk_payment_id"],
+    }
+
+
+@pytest.mark.integration
+@pytest.mark.timeout(60)
+def test_denied_request_logs_its_key_and_no_bulk_payment_id(
+    create_firms: "CreateFirms", api: "Api", request_log: pytest.LogCaptureFixture
+) -> None:
+    """NFR-8: a 422 -> status 422, the key, ``bulk_payment_id`` ``None``; no body."""
+    payer, payee = create_firms(100, 0)
+    key = api.new_key()
+    request_log.clear()
+
+    response = api.post(api.body(payer, ("1.01", payee, BODY_SENTINEL)), key)
+
+    assert response.status_code == 422, response.text
+    record = the_request_record(request_log)
+    assert logged(record) == {
+        "method": "POST",
+        "path": "/v1/bulk-payments",
+        "status": 422,
+        "idempotency_key": key,
+        "bulk_payment_id": None,
+    }
+    assert_no_sentinel(record)
+
+
+@pytest.mark.timeout(30)
+def test_malformed_idempotency_key_is_not_logged(
+    client_for: "ClientFor", post: "Post", request_log: pytest.LogCaptureFixture
+) -> None:
+    """NFR-8 / INV-12: a key outside the contract pattern -> 400 logged with key ``None``;
+    the untrusted header text never reaches the log."""
+    app = app_with(ExplodingUnitOfWork)
+    malformed = f"{HEADER_SENTINEL} with spaces"
+
+    with client_for(app) as client:
+        response = post(client, {"payer_firm_uuid": BODY_SENTINEL}, malformed)
+
+    assert response.status_code == 400, response.text
+    record = the_request_record(request_log)
+    assert logged(record) == {
+        "method": "POST",
+        "path": "/v1/bulk-payments",
+        "status": 400,
+        "idempotency_key": None,
+        "bulk_payment_id": None,
+    }
+    assert_no_sentinel(record)
+
+
+@pytest.mark.timeout(30)
+def test_logged_path_has_no_query_string(
+    client_for: "ClientFor", request_log: pytest.LogCaptureFixture
+) -> None:
+    """NFR-8: ``GET /health?probe=...`` is logged as path ``/health`` without the query."""
+    app = app_with(ExplodingUnitOfWork)
+
+    with client_for(app) as client:
+        response = client.get(f"/health?probe={HEADER_SENTINEL}")
+
+    assert response.status_code == 200, response.text
+    record = the_request_record(request_log)
+    assert logged(record) == {
+        "method": "GET",
+        "path": "/health",
+        "status": 200,
+        "idempotency_key": None,
+        "bulk_payment_id": None,
+    }
+    assert_no_sentinel(record)
+
+
+@pytest.mark.timeout(30)
+def test_request_that_fails_unexpectedly_is_logged_with_status_500(
+    client_for: "ClientFor", post: "Post", request_log: pytest.LogCaptureFixture
+) -> None:
+    """NFR-8 / AC-15: an exception escaping the route -> one record with status 500, the key
+    and no bulk payment id."""
+    app = app_with(ExplodingUnitOfWork)
+    key = str(uuid4())
+    body = {
+        "payer_firm_uuid": str(uuid4()),
+        "payments": [{"amount": "1.00", "payee_firm_uuid": str(uuid4()), "description": "Fee"}],
+    }
+
+    with client_for(app) as client:
+        response = post(client, body, key)
+
+    assert response.status_code == 500, response.text
+    record = the_request_record(request_log)
+    assert logged(record) == {
+        "method": "POST",
+        "path": "/v1/bulk-payments",
+        "status": 500,
+        "idempotency_key": key,
+        "bulk_payment_id": None,
+    }
+=== tests/api/test_service_busy.py
+"""T-6: a busy database answers 503 ``service_busy`` with ``Retry-After`` (NFR-7, INV-15).
+
+When the unit of work raises ``ServiceBusy`` (lock timeout, statement timeout, deadlock, pool
+exhausted, database unreachable; the translation itself is tested against the real database in
+``tests/integration/test_concurrency_and_timeouts.py``), the HTTP answer is exactly the
+contract's 503: ``{"error": {"code": "service_busy", "message": "The service is busy. Retry the
+request with the same Idempotency-Key."}}``, ``application/json``, ``Retry-After: 1``.
+
+The application is built with ``build_http_app`` around a ``MakeBulkPayment`` whose unit of
+work is a test double at the port boundary (as in ``tests/api/test_internal_errors.py``).
+"""
+
+from collections.abc import Callable
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, Self
+from uuid import uuid4
+
+import pytest
+from fastapi import FastAPI
+
+from firm_payments.application.make_bulk_payment import MakeBulkPayment
+from firm_payments.application.ports import ServiceBusy
+from firm_payments.interface.routes import build_http_app
+from firm_payments.interface.schemas import ErrorResponse
+
+if TYPE_CHECKING:
+    from tests.api.conftest import ClientFor, Post
+
+SERVICE_BUSY_BODY = {
+    "error": {
+        "code": "service_busy",
+        "message": "The service is busy. Retry the request with the same Idempotency-Key.",
+    }
+}
+"""The exact 503 body of ``POST /v1/bulk-payments`` (contract example)."""
+
+
+class BusyUnitOfWork:
+    """Fails like the real unit of work when the database is busy."""
+
+    def __enter__(self) -> Self:
+        raise ServiceBusy
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        return None
+
+
+def app_with(uow_factory: "Callable[[], Any]") -> FastAPI:
+    """The HTTP application around ``MakeBulkPayment(uow_factory)``; the database counts as
+    reachable for ``GET /health``."""
+    return build_http_app(MakeBulkPayment(uow_factory), lambda: True, lambda: None)
+
+
+@pytest.mark.timeout(30)
+def test_busy_database_gets_503_service_busy_with_retry_after_one_second(
+    client_for: "ClientFor", post: "Post"
+) -> None:
+    """NFR-7 / INV-15 / FR-11: ``ServiceBusy`` -> 503, exactly the contract body (no
+    ``details``), ``application/json`` and ``Retry-After: 1``."""
+    # Given a service whose database is busy
+    app = app_with(BusyUnitOfWork)
+
+    # When a valid request is sent
+    with client_for(app) as client:
+        response = post(
+            client,
+            {
+                "payer_firm_uuid": str(uuid4()),
+                "payments": [
+                    {"amount": "1.00", "payee_firm_uuid": str(uuid4()), "description": "Fee"}
+                ],
+            },
+            str(uuid4()),
+        )
+
+    # Then the answer is the contract's retryable 503
+    assert response.status_code == 503, response.text
+    assert response.headers["content-type"] == "application/json"
+    assert response.headers["retry-after"] == "1"
+    assert response.json() == SERVICE_BUSY_BODY
+    ErrorResponse.model_validate(response.json())

@@ -1,0 +1,351 @@
+openapi: 3.1.0
+info:
+  title: Firm Payments
+  version: 1.0.0
+  description: |
+    Bulk payments between firms on the platform. One request debits one paying firm and credits
+    one or more receiving firms, all or nothing. Requirements: docs/PRD.md. Design:
+    docs/architecture.md.
+
+    Money amounts are strings in US dollars with at most two decimals on input
+    (`^(0|[1-9][0-9]*)(\.[0-9]{1,2})?$`, greater than zero, at most 1000000000.00) and always
+    exactly two decimals on output.
+
+    Unknown fields are rejected everywhere. JSON numbers, booleans and `null` are never accepted
+    where a string is expected. Request body at most 1 MiB.
+
+    Every request to `POST /v1/bulk-payments` must carry an `Idempotency-Key` header. The first
+    request with a key is processed; later requests with the same key and the same (parsed) body
+    get the stored response (201 or 422) without moving money again; the same key with a
+    different body gets 409. Requests rejected with 400, 503 or 500 do not consume the key.
+
+    Every error response, including a path that does not exist (404 `not_found`) and a method a
+    path does not support (405 `method_not_allowed`, with the `Allow` header), has the `Error`
+    body.
+servers:
+  - url: http://localhost:8000
+    description: Local single instance
+  - url: http://localhost:8080
+    description: Local load-balanced instances (nginx)
+
+paths:
+  /v1/bulk-payments:
+    post:
+      operationId: makeBulkPayment
+      summary: Pay several firms from one firm's balance, all or nothing
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkPaymentRequest'
+            example:
+              payer_firm_uuid: 3f1c9a2e-7b4d-4c1e-9a55-2d8e6f0b7c41
+              payments:
+                - amount: '6250'
+                  payee_firm_uuid: e5f18b3c-2a9d-4c07-8e6b-1d4a7f9c3b25
+                  description: Overflow returns, August 2026
+                - amount: '5800.5'
+                  payee_firm_uuid: e5f18b3c-2a9d-4c07-8e6b-1d4a7f9c3b25
+                  description: Amended returns, August 2026
+                - amount: '1200.75'
+                  payee_firm_uuid: 8b2e4c71-0d3a-4f6e-b1c9-5a7d2e9f4c10
+                  description: Bookkeeping cleanup, 3 clients
+      responses:
+        '201':
+          description: All payments made; balances and ledger updated in one transaction.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkPaymentResult'
+              example:
+                bulk_payment_id: 0b6f3c1e-5d2a-4f8b-9c71-2e4d6a8f1b30
+                payer_firm_uuid: 3f1c9a2e-7b4d-4c1e-9a55-2d8e6f0b7c41
+                total: '13251.25'
+                payments:
+                  - id: 1
+                    payee_firm_uuid: e5f18b3c-2a9d-4c07-8e6b-1d4a7f9c3b25
+                    amount: '6250.00'
+                    description: Overflow returns, August 2026
+                  - id: 2
+                    payee_firm_uuid: e5f18b3c-2a9d-4c07-8e6b-1d4a7f9c3b25
+                    amount: '5800.50'
+                    description: Amended returns, August 2026
+                  - id: 3
+                    payee_firm_uuid: 8b2e4c71-0d3a-4f6e-b1c9-5a7d2e9f4c10
+                    amount: '1200.75'
+                    description: Bookkeeping cleanup, 3 clients
+                created_at: '2026-12-04T10:15:30.123456Z'
+        '400':
+          description: |
+            The request is malformed or invalid (JSON syntax, content type, missing / null /
+            wrong-typed / unknown field, a key repeated within one JSON object, amount format or
+            bounds, UUID format, list or string length, body size, missing or malformed
+            Idempotency-Key). Nothing changes; the key is not consumed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: invalid_request
+                  message: The request is invalid.
+                  details:
+                    - field: payments[1].amount
+                      issue: must be a string of dollars with at most two decimals, greater than zero
+        '409':
+          description: The Idempotency-Key was already used with a different request body. Nothing changes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: idempotency_key_conflict
+                  message: This Idempotency-Key was already used with a different request.
+        '422':
+          description: |
+            Denied by a business rule; nothing changes. Codes: `insufficient_funds` (payer balance
+            below the total), `unknown_firm` (payer or a payee does not exist), `self_payment` (a
+            payee is the payer), `balance_limit_exceeded` (a payee's balance would exceed the
+            limit). The outcome is stored under the Idempotency-Key and replayed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: insufficient_funds
+                  message: The paying firm does not have enough funds for all payments in the request.
+        '503':
+          description: Busy (lock wait or pool timeout). Nothing changes; the key is not consumed. Retry with the same key.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: service_busy
+                  message: The service is busy. Retry the request with the same Idempotency-Key.
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /health:
+    get:
+      operationId: health
+      summary: Liveness and database reachability
+      responses:
+        '200':
+          description: The service is up and can reach the database.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: ok
+        '503':
+          description: The database is not reachable, or no pooled connection became free within the pool timeout.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: service_busy
+                  message: The database is not reachable.
+
+components:
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Client-chosen key, unique per intended bulk payment; reuse it only to retry that payment. A UUID fits.
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9_-]{1,64}$'
+      example: 7d9e2f4a-1c3b-4e5d-8f6a-9b0c1d2e3f4a
+
+  responses:
+    InternalError:
+      description: Unexpected error. Nothing is committed. The body never contains internal details.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: internal_error
+              message: Internal server error.
+
+    NotFound:
+      description: No such path. Returned for any path not listed in this contract.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: not_found
+              message: The requested resource was not found.
+
+    MethodNotAllowed:
+      description: The path exists but does not support this method. The `Allow` header lists the supported methods.
+      headers:
+        Allow:
+          schema:
+            type: string
+          example: POST
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: method_not_allowed
+              message: The method is not allowed for this resource.
+
+  schemas:
+    Uuid:
+      type: string
+      format: uuid
+      pattern: '^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'
+
+    AmountIn:
+      type: string
+      description: US dollars, at most two decimals, no sign, no leading zeros, > 0 and <= 1000000000.00.
+      pattern: '^(0|[1-9][0-9]*)(\.[0-9]{1,2})?$'
+      maxLength: 13
+      examples: ['300', '5800.5', '1200.75', '0.01']
+
+    AmountOut:
+      type: string
+      description: US dollars with exactly two decimals.
+      pattern: '^(0|[1-9][0-9]*)\.[0-9]{2}$'
+
+    Description:
+      type: string
+      minLength: 1
+      maxLength: 500
+      description: Free text, 1–500 characters, not only whitespace. Stored and returned as is.
+
+    PaymentIn:
+      type: object
+      additionalProperties: false
+      required: [amount, payee_firm_uuid, description]
+      properties:
+        amount:
+          $ref: '#/components/schemas/AmountIn'
+        payee_firm_uuid:
+          $ref: '#/components/schemas/Uuid'
+        description:
+          $ref: '#/components/schemas/Description'
+
+    BulkPaymentRequest:
+      type: object
+      additionalProperties: false
+      required: [payer_firm_uuid, payments]
+      properties:
+        payer_firm_uuid:
+          $ref: '#/components/schemas/Uuid'
+        payments:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          description: Several payments to the same payee are allowed; a payee equal to the payer is denied (422).
+          items:
+            $ref: '#/components/schemas/PaymentIn'
+
+    PaymentOut:
+      type: object
+      additionalProperties: false
+      required: [id, payee_firm_uuid, amount, description]
+      properties:
+        id:
+          type: integer
+          format: int64
+          description: Identifier of the stored payment.
+        payee_firm_uuid:
+          $ref: '#/components/schemas/Uuid'
+        amount:
+          $ref: '#/components/schemas/AmountOut'
+        description:
+          $ref: '#/components/schemas/Description'
+
+    BulkPaymentResult:
+      type: object
+      additionalProperties: false
+      required: [bulk_payment_id, payer_firm_uuid, total, payments, created_at]
+      properties:
+        bulk_payment_id:
+          $ref: '#/components/schemas/Uuid'
+        payer_firm_uuid:
+          $ref: '#/components/schemas/Uuid'
+        total:
+          $ref: '#/components/schemas/AmountOut'
+        payments:
+          type: array
+          description: In request order.
+          items:
+            $ref: '#/components/schemas/PaymentOut'
+        created_at:
+          type: string
+          format: date-time
+
+    ErrorDetail:
+      type: object
+      additionalProperties: false
+      required: [field, issue]
+      properties:
+        field:
+          type: string
+          description: Path of the offending input, e.g. `payments[2].amount`, `body`, `Idempotency-Key`.
+        issue:
+          type: string
+
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum:
+                - invalid_request
+                - unknown_firm
+                - self_payment
+                - insufficient_funds
+                - balance_limit_exceeded
+                - idempotency_key_conflict
+                - service_busy
+                - internal_error
+                - not_found
+                - method_not_allowed
+            message:
+              type: string
+            details:
+              type: array
+              description: Present only for 400.
+              items:
+                $ref: '#/components/schemas/ErrorDetail'
+
+    Health:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]

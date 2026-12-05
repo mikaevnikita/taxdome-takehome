@@ -1,0 +1,929 @@
+"""Composition root: settings -> engine -> unit of work factory -> use case -> HTTP app.
+
+The only module that sees every layer. Started by Uvicorn as an application factory:
+``uvicorn --factory firm_payments.main:create_app``. A missing ``DATABASE_URL`` stops start-up
+with a message naming the variable (AC-16).
+"""
+
+import logging
+import os
+from functools import partial
+from typing import Final
+
+from fastapi import FastAPI
+
+from firm_payments.application.make_bulk_payment import MakeBulkPayment
+from firm_payments.infrastructure.config import Settings
+from firm_payments.infrastructure.db import check_database, create_db_engine
+from firm_payments.infrastructure.unit_of_work import SqlUnitOfWork
+from firm_payments.interface.routes import build_http_app
+
+
+def build_app(settings: Settings) -> FastAPI:
+    """Wire the application for ``settings``: engine, ``SqlUnitOfWork``, routes.
+
+    The engine's connection pool is disposed when the application shuts down.
+    """
+    engine = create_db_engine(settings)
+    return build_http_app(
+        MakeBulkPayment(partial(SqlUnitOfWork, engine)),
+        partial(check_database, engine),
+        on_shutdown=engine.dispose,
+    )
+
+
+LOG_FORMAT: Final = "%(asctime)s %(levelname)s %(name)s %(message)s"
+"""Format of every service log line (stderr)."""
+
+
+def configure_logging(log_level: str) -> None:
+    """Send ``firm_payments`` logs at ``log_level`` (``Settings.log_level``) and above to stderr.
+
+    Called once by ``create_app``, not by ``build_app`` (tests configure capture themselves).
+    Records still propagate to the root logger; Uvicorn's default configuration attaches no root
+    handler, so each line is written once.
+    """
+    handler = logging.StreamHandler()  # stderr
+    handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    service_logger = logging.getLogger("firm_payments")
+    service_logger.addHandler(handler)
+    service_logger.setLevel(log_level)
+
+
+def create_app() -> FastAPI:
+    """Uvicorn factory: read ``Settings`` from ``os.environ``, configure logging, build the app.
+
+    Raises:
+        ConfigError: required configuration is missing or invalid.
+    """
+    settings = Settings.from_env(os.environ)
+    configure_logging(settings.log_level)
+    return build_app(settings)
+"""HTTP routes: ``POST /v1/bulk-payments`` and ``GET /health`` (api/openapi.yaml).
+
+``POST /v1/bulk-payments`` reads the raw body, rejects a non-``application/json`` content type
+or a body over ``MAX_BODY_BYTES`` before parsing, validates the ``Idempotency-Key`` header and
+the body (``BulkPaymentRequest``), builds a ``MakeBulkPaymentCommand`` and runs the synchronous
+use case in Starlette's thread pool. Status: 201 result, 422 denial, 400 invalid, 409 conflict,
+503 busy, 500 internal. One log line per request: method, path, status, duration, idempotency
+key, bulk payment id; never the body.
+
+The use case and the database check are taken from ``app.state`` (set by ``build_http_app``).
+"""
+
+import logging
+import re
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from datetime import UTC
+from typing import Final
+from uuid import UUID
+
+from fastapi import APIRouter, FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse, Response
+from pydantic import ValidationError
+
+from firm_payments.application.dto import BulkPaymentResult, Denial, MakeBulkPaymentCommand
+from firm_payments.application.make_bulk_payment import MakeBulkPayment
+from firm_payments.domain.errors import InvalidAmount
+from firm_payments.domain.money import Money, format_amount, parse_amount
+from firm_payments.domain.transfer import PaymentOrder
+from firm_payments.interface.errors import (
+    BODY_FIELD,
+    DATABASE_UNREACHABLE_MESSAGE,
+    INTERNAL_ERROR_MESSAGE,
+    InvalidRequest,
+    denial_response,
+    error_response,
+    install_error_handlers,
+    validation_details,
+)
+from firm_payments.interface.schemas import (
+    IDEMPOTENCY_KEY_PATTERN,
+    BulkPaymentRequest,
+    BulkPaymentResponse,
+    ErrorDetail,
+    HealthResponse,
+    PaymentOut,
+)
+
+MAX_BODY_BYTES: Final = 1_048_576
+"""Largest accepted request body: 1 MiB."""
+
+IDEMPOTENCY_KEY_HEADER: Final = "Idempotency-Key"
+IDEMPOTENCY_KEY_ISSUE: Final = "required; 1 to 64 characters from A-Z, a-z, 0-9, '_' and '-'"
+"""Fixed issue text for a missing or malformed key; the received value is never echoed."""
+JSON_CONTENT_TYPE: Final = "application/json"
+JSON_CHARSET_PARAMETER: Final = "charset=utf-8"
+"""The only media type parameter accepted with ``application/json`` (compared lower-cased)."""
+CONTENT_TYPE_HEADER: Final = "Content-Type"
+CONTENT_TYPE_ISSUE: Final = "must be application/json, optionally with charset=utf-8"
+BODY_TOO_LARGE_ISSUE: Final = "must be at most 1 MiB"
+BLANK_DESCRIPTION_ISSUE: Final = "must not be only whitespace"
+NUL_DESCRIPTION_ISSUE: Final = "must not contain the NUL character (U+0000)"
+"""PostgreSQL ``text`` cannot store NUL, so it is rejected as input instead of failing in the DB."""
+
+REQUEST_LOGGER_NAME: Final = "firm_payments.requests"
+"""Logger of the one-line-per-request outcome log (``log_request``)."""
+
+request_logger = logging.getLogger(REQUEST_LOGGER_NAME)
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+
+def parse_command(
+    body: bytes,
+    content_type: str | None,
+    idempotency_key: str | None,
+) -> MakeBulkPaymentCommand:
+    """Validate the raw request parts and build the use-case command.
+
+    Checks run in this order, each stage stopping the request with its own details: the
+    idempotency key; the content type (``is_json_content_type``); the body size (at most
+    ``MAX_BODY_BYTES``, checked before parsing); JSON syntax and the ``BulkPaymentRequest``
+    schema (``validation_details``); then, per payment in index order, the amount
+    (``parse_amount``, contract issue text) and the description: only whitespace (Unicode spaces
+    included) or containing NUL (U+0000) is rejected, at most one detail per description.
+    Descriptions are otherwise kept exactly as sent.
+
+    Raises:
+        InvalidRequest: with one detail per offending input.
+    """
+    if idempotency_key is None or not re.fullmatch(IDEMPOTENCY_KEY_PATTERN, idempotency_key):
+        raise InvalidRequest(
+            (ErrorDetail(field=IDEMPOTENCY_KEY_HEADER, issue=IDEMPOTENCY_KEY_ISSUE),)
+        )
+    if not is_json_content_type(content_type):
+        raise InvalidRequest((ErrorDetail(field=CONTENT_TYPE_HEADER, issue=CONTENT_TYPE_ISSUE),))
+    if len(body) > MAX_BODY_BYTES:
+        raise InvalidRequest((ErrorDetail(field=BODY_FIELD, issue=BODY_TOO_LARGE_ISSUE),))
+    try:
+        request = BulkPaymentRequest.model_validate_json(body)
+    except ValidationError as error:
+        raise InvalidRequest(validation_details(error)) from None
+    details: list[ErrorDetail] = []
+    amounts: list[Money] = []
+    for index, payment in enumerate(request.payments):
+        try:
+            amounts.append(parse_amount(payment.amount))
+        except InvalidAmount as error:
+            details.append(ErrorDetail(field=f"payments[{index}].amount", issue=error.reason))
+        if not payment.description.strip():
+            details.append(
+                ErrorDetail(field=f"payments[{index}].description", issue=BLANK_DESCRIPTION_ISSUE)
+            )
+        elif "\x00" in payment.description:
+            details.append(
+                ErrorDetail(field=f"payments[{index}].description", issue=NUL_DESCRIPTION_ISSUE)
+            )
+    if details:
+        raise InvalidRequest(tuple(details))
+    return MakeBulkPaymentCommand(
+        idempotency_key=idempotency_key,
+        payer_uuid=UUID(request.payer_firm_uuid),
+        orders=tuple(
+            PaymentOrder(
+                payee_uuid=UUID(payment.payee_firm_uuid),
+                amount=amount,
+                description=payment.description,
+            )
+            for payment, amount in zip(request.payments, amounts, strict=True)
+        ),
+    )
+
+
+def is_json_content_type(content_type: str | None) -> bool:
+    """Tell whether ``content_type`` is JSON in UTF-8 (owner decision 2026-12-04).
+
+    The media type must be ``application/json`` and the only allowed parameter is
+    ``charset=utf-8``, with or without a space after ``;``; both are compared case-insensitively.
+    A missing header, another media type, charset or any other parameter is rejected.
+    """
+    if content_type is None:
+        return False
+    media_type, separator, parameters = content_type.partition(";")
+    if media_type.strip().lower() != JSON_CONTENT_TYPE:
+        return False
+    return not separator or parameters.strip().lower() == JSON_CHARSET_PARAMETER
+
+
+def result_response(result: BulkPaymentResult) -> JSONResponse:
+    """Build the 201 response for an accepted ``result`` (contract ``BulkPaymentResult``).
+
+    Amounts are formatted with ``format_amount`` (always two decimals), uuids as lowercase
+    hyphenated strings, payments in request order, ``created_at`` as ISO 8601 in UTC. Used for a
+    new result and for a replayed one alike.
+    """
+    body = BulkPaymentResponse(
+        bulk_payment_id=str(result.bulk_payment_id),
+        payer_firm_uuid=str(result.payer_uuid),
+        total=format_amount(result.total),
+        payments=[
+            PaymentOut(
+                id=payment.id,
+                payee_firm_uuid=str(payment.payee_uuid),
+                amount=format_amount(payment.amount),
+                description=payment.description,
+            )
+            for payment in result.payments
+        ],
+        created_at=result.created_at.astimezone(UTC),
+    )
+    return JSONResponse(status_code=201, content=body.model_dump(mode="json"))
+
+
+@router.post("/v1/bulk-payments", status_code=201)
+async def post_bulk_payment(request: Request) -> JSONResponse:
+    """Make a bulk payment, all or nothing (operation ``makeBulkPayment``)."""
+    command = parse_command(
+        await request.body(),
+        request.headers.get("content-type"),
+        request.headers.get(IDEMPOTENCY_KEY_HEADER),
+    )
+    use_case: MakeBulkPayment = request.app.state.make_bulk_payment
+    outcome = await run_in_threadpool(use_case.execute, command)
+    if isinstance(outcome, Denial):
+        return denial_response(outcome)
+    request.state.bulk_payment_id = str(outcome.bulk_payment_id)  # for ``log_request``
+    return result_response(outcome)
+
+
+@router.get("/health")
+async def get_health(request: Request) -> JSONResponse:
+    """Return 200 ``{"status": "ok"}`` if the database is reachable, else 503 ``service_busy``."""
+    check_database: Callable[[], bool] = request.app.state.check_database
+    if await run_in_threadpool(check_database):
+        return JSONResponse(status_code=200, content=HealthResponse(status="ok").model_dump())
+    return error_response(503, "service_busy", DATABASE_UNREACHABLE_MESSAGE)
+
+
+async def log_request(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
+    """HTTP middleware: log exactly one INFO line on ``request_logger`` per request (NFR-8).
+
+    The record carries these attributes (``extra``), also rendered in the message:
+    ``method``, ``path`` (no query string), ``status`` (int), ``duration_ms`` (float),
+    ``idempotency_key`` (the header value only if it matches ``IDEMPOTENCY_KEY_PATTERN``, else
+    ``None``, so untrusted text never reaches the log) and ``bulk_payment_id`` (the uuid string
+    of an accepted or replayed 201 result, read from ``request.state.bulk_payment_id`` set by the
+    route; ``None`` otherwise). Never logs the request or response body or any other header.
+    An exception escaping ``call_next`` (one no handler in interface/errors.py took) is logged
+    once at ERROR with its traceback on ``logger`` and answered here with the fixed 500
+    ``internal_error`` body (no exception text); the outcome line then has status 500 and the
+    exception does not escape the application, so the server does not log it a second time.
+    """
+    started = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        logger.exception("Unhandled exception while handling a request")
+        response = error_response(500, "internal_error", INTERNAL_ERROR_MESSAGE)
+    _log_outcome(request, response.status_code, started)
+    return response
+
+
+def _log_outcome(request: Request, status: int, started: float) -> None:
+    """Write the one outcome line of ``log_request`` (see there for the attributes)."""
+    key = request.headers.get(IDEMPOTENCY_KEY_HEADER)
+    if key is not None and not re.fullmatch(IDEMPOTENCY_KEY_PATTERN, key):
+        key = None
+    outcome = {
+        "method": request.method,
+        "path": request.url.path,
+        "status": status,
+        "duration_ms": (time.perf_counter() - started) * 1000,
+        "idempotency_key": key,
+        "bulk_payment_id": getattr(request.state, "bulk_payment_id", None),
+    }
+    request_logger.info(
+        "%(method)s %(path)s %(status)d %(duration_ms).1fms "
+        "idempotency_key=%(idempotency_key)s bulk_payment_id=%(bulk_payment_id)s",
+        outcome,
+        extra=outcome,
+    )
+
+
+def build_http_app(
+    make_bulk_payment: MakeBulkPayment,
+    check_database: Callable[[], bool],
+    on_shutdown: Callable[[], None],
+) -> FastAPI:
+    """Create the FastAPI application with the routes, the central error handlers and the
+    ``log_request`` middleware.
+
+    ``on_shutdown`` runs when the application stops (e.g. to close the connection pool).
+    Interactive docs are disabled; the contract is api/openapi.yaml.
+    """
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            on_shutdown()
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.state.make_bulk_payment = make_bulk_payment
+    app.state.check_database = check_database
+    app.include_router(router)
+    install_error_handlers(app)
+    app.middleware("http")(log_request)
+    return app
+"""Use case: make a bulk payment, all or nothing, exactly once per idempotency key.
+
+Flow inside one unit of work (docs/architecture.md sections 4 and 6):
+claim the key -> on an existing key compare hashes (conflict or replay, no writes) ->
+lock the payer and payees -> ``plan_transfer`` -> on acceptance write balances, bulk payment,
+payments and ledger entries -> store the outcome (denials too) -> commit.
+"""
+
+import hashlib
+import json
+from typing import Final
+
+from firm_payments.application.dto import Denial, DenialCode, MakeBulkPaymentCommand, Outcome
+from firm_payments.application.ports import ServiceBusy, UnitOfWorkFactory
+from firm_payments.domain.errors import (
+    BalanceLimitExceeded,
+    DomainError,
+    InsufficientFunds,
+    SelfPayment,
+    UnknownFirm,
+)
+from firm_payments.domain.transfer import plan_transfer
+
+DENIAL_MESSAGES: Final[dict[DenialCode, str]] = {
+    "unknown_firm": "The paying firm or a receiving firm does not exist.",
+    "self_payment": "A firm cannot pay itself.",
+    "insufficient_funds": (
+        "The paying firm does not have enough funds for all payments in the request."
+    ),
+    "balance_limit_exceeded": "A receiving firm's balance would exceed the allowed limit.",
+}
+"""Fixed client messages per denial code."""
+
+
+class IdempotencyConflict(Exception):
+    """The idempotency key was already used with a different request (HTTP 409)."""
+
+
+def request_hash(command: MakeBulkPaymentCommand) -> str:
+    """Return the SHA-256 hex digest of the canonical JSON of the parsed request.
+
+    Covers the payer uuid and, in request order, each payment's amount in cents, payee uuid and
+    description; the idempotency key is excluded. Formatting differences of the original body
+    (``"300"`` vs ``"300.00"``, key order, whitespace, uuid letter case) give the same hash.
+    """
+    canonical = {
+        "payer_uuid": str(command.payer_uuid),
+        "payments": [
+            {
+                "amount_cents": order.amount.cents,
+                "payee_uuid": str(order.payee_uuid),
+                "description": order.description,
+            }
+            for order in command.orders
+        ],
+    }
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("ascii")).hexdigest()
+
+
+def denial_for(error: DomainError) -> Denial:
+    """Map a business denial error to its ``Denial`` (code and fixed message).
+
+    Raises:
+        TypeError: ``error`` is not a business denial (e.g. ``InvalidAmount``).
+    """
+    code: DenialCode
+    if isinstance(error, UnknownFirm):
+        code = "unknown_firm"
+    elif isinstance(error, SelfPayment):
+        code = "self_payment"
+    elif isinstance(error, InsufficientFunds):
+        code = "insufficient_funds"
+    elif isinstance(error, BalanceLimitExceeded):
+        code = "balance_limit_exceeded"
+    else:
+        raise TypeError(f"not a business denial: {type(error).__name__}")
+    return Denial(code=code, message=DENIAL_MESSAGES[code])
+
+
+class MakeBulkPayment:
+    """Executes bulk payments; one call is one database transaction."""
+
+    def __init__(self, uow_factory: UnitOfWorkFactory) -> None:
+        """Keep the factory that creates one unit of work per call."""
+        self._uow_factory = uow_factory
+
+    def execute(self, command: MakeBulkPaymentCommand) -> Outcome:
+        """Process ``command`` and return its outcome (new or replayed).
+
+        A replay (same key, same hash) returns the stored outcome and writes nothing; the
+        stored outcome is not re-decided on the current balances.
+
+        Raises:
+            IdempotencyConflict: the key was used with a different request; nothing written.
+            ServiceBusy: raised by the ports on timeouts; nothing written. Also raised if an
+                existing key has no outcome yet (its claiming transaction is still open), which
+                ``claim`` normally prevents by waiting for that transaction.
+        """
+        key = command.idempotency_key
+        fingerprint = request_hash(command)
+        with self._uow_factory() as uow:
+            if not uow.idempotency.claim(key, fingerprint):
+                # Replay or conflict: read only, leaving the block without commit writes nothing.
+                stored = uow.idempotency.get(key)
+                if stored.request_hash != fingerprint:
+                    raise IdempotencyConflict
+                if stored.outcome is None:
+                    raise ServiceBusy
+                return stored.outcome
+            payee_uuids = {order.payee_uuid for order in command.orders}
+            firms = uow.firms.lock_by_uuids(frozenset({command.payer_uuid} | payee_uuids))
+            outcome: Outcome
+            try:
+                plan = plan_transfer(command.payer_uuid, command.orders, firms)
+            except (UnknownFirm, SelfPayment, InsufficientFunds, BalanceLimitExceeded) as error:
+                # A denial writes no balance and no transfer; only the outcome under the key.
+                outcome = denial_for(error)
+            else:
+                uow.firms.set_balances(plan.new_balances)
+                outcome = uow.transfers.add(plan, key)
+            uow.idempotency.save_outcome(key, outcome)
+            uow.commit()
+        return outcome
+"""SQL implementations of the application ports, bound to one open connection (transaction).
+
+Every statement uses SQLAlchemy Core with bound parameters; no SQL is built from input by
+string formatting. Statements follow docs/architecture.md section 6: key claim with
+``INSERT ... ON CONFLICT (key) DO NOTHING RETURNING key``; firm lock with
+``SELECT ... WHERE uuid IN (...) ORDER BY id FOR UPDATE`` (one statement, primary-key order);
+balances with one ``UPDATE ... FROM (VALUES ...)``; one multi-row insert per table.
+Database timeouts, deadlocks and lost connections are translated into ``ServiceBusy``.
+"""
+
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from typing import Any, Final
+from uuid import UUID, uuid4
+
+import psycopg
+from sqlalchemy import BigInteger, Connection, column, insert, select, update, values
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+from firm_payments.application.dto import (
+    BulkPaymentResult,
+    CreatedPayment,
+    Denial,
+    Outcome,
+    StoredOutcome,
+)
+from firm_payments.application.ports import ServiceBusy
+from firm_payments.domain.firm import Firm
+from firm_payments.domain.money import Money
+from firm_payments.domain.transfer import TransferPlan
+from firm_payments.infrastructure.tables import (
+    bulk_payments,
+    firms,
+    idempotency_keys,
+    ledger_entries,
+    payments,
+)
+
+BUSY_SQLSTATES: Final = frozenset({"55P03", "57014", "40P01"})
+"""Server errors that mean "busy, retry": lock timeout, statement timeout, deadlock."""
+
+
+@contextmanager
+def service_busy_on_database_contention() -> Iterator[None]:
+    """Translate database contention and unavailability raised inside the block into
+    ``ServiceBusy`` (the original error is chained as ``__cause__``).
+
+    Busy means: no pooled connection within the pool timeout; an ``OperationalError`` whose
+    SQLSTATE is in ``BUSY_SQLSTATES``; or an ``OperationalError`` without a SQLSTATE, which the
+    driver raises when the server cannot be reached or the connection is lost. Every other error
+    (constraint violations included) propagates unchanged. The caller's transaction is rolled
+    back by the unit of work, so nothing is written.
+    """
+    try:
+        yield
+    except PoolTimeoutError as error:
+        raise ServiceBusy from error
+    except OperationalError as error:
+        sqlstate = error.orig.sqlstate if isinstance(error.orig, psycopg.Error) else None
+        if sqlstate is None or sqlstate in BUSY_SQLSTATES:
+            raise ServiceBusy from error
+        raise
+
+
+def _result_to_json(result: BulkPaymentResult) -> dict[str, Any]:
+    """Encode an accepted result for the ``outcome`` JSONB column (money in integer cents)."""
+    return {
+        "bulk_payment_id": str(result.bulk_payment_id),
+        "payer_uuid": str(result.payer_uuid),
+        "total_cents": result.total.cents,
+        "payments": [
+            {
+                "id": payment.id,
+                "payee_uuid": str(payment.payee_uuid),
+                "amount_cents": payment.amount.cents,
+                "description": payment.description,
+            }
+            for payment in result.payments
+        ],
+        "created_at": result.created_at.isoformat(),
+    }
+
+
+def _result_from_json(data: dict[str, Any]) -> BulkPaymentResult:
+    """Decode what ``_result_to_json`` stored back into an equal ``BulkPaymentResult``."""
+    return BulkPaymentResult(
+        bulk_payment_id=UUID(data["bulk_payment_id"]),
+        payer_uuid=UUID(data["payer_uuid"]),
+        total=Money(int(data["total_cents"])),
+        payments=tuple(
+            CreatedPayment(
+                id=int(payment["id"]),
+                payee_uuid=UUID(payment["payee_uuid"]),
+                amount=Money(int(payment["amount_cents"])),
+                description=str(payment["description"]),
+            )
+            for payment in data["payments"]
+        ),
+        created_at=datetime.fromisoformat(data["created_at"]),
+    )
+
+
+def _denial_to_json(denial: Denial) -> dict[str, Any]:
+    """Encode a denial for the ``outcome`` JSONB column as ``{"code", "message"}``."""
+    return {"code": denial.code, "message": denial.message}
+
+
+def _outcome_to_json(outcome: Outcome) -> dict[str, Any]:
+    """Encode any outcome for the ``outcome`` JSONB column (see ``_outcome_from_json``)."""
+    if isinstance(outcome, Denial):
+        return _denial_to_json(outcome)
+    return _result_to_json(outcome)
+
+
+def _outcome_from_json(data: dict[str, Any]) -> Outcome:
+    """Decode a stored outcome: a denial has ``code``, an accepted result never has it."""
+    if "code" in data:
+        return Denial(code=data["code"], message=str(data["message"]))
+    return _result_from_json(data)
+
+
+class SqlIdempotencyRepository:
+    """``IdempotencyRepository`` on table ``idempotency_keys``.
+
+    Outcomes are stored as JSONB and read back into equal ``Outcome`` values (money as integer
+    cents, uuids as strings, ``created_at`` as ISO 8601 with time zone).
+    """
+
+    def __init__(self, connection: Connection) -> None:
+        """Bind to the unit of work's connection."""
+        self._connection = connection
+
+    def claim(self, key: str, request_hash: str) -> bool:
+        """See ``IdempotencyRepository.claim``."""
+        statement = (
+            pg_insert(idempotency_keys)
+            .values(key=key, request_hash=request_hash)
+            .on_conflict_do_nothing(index_elements=[idempotency_keys.c.key])
+            .returning(idempotency_keys.c.key)
+        )
+        with service_busy_on_database_contention():
+            return self._connection.execute(statement).first() is not None
+
+    def get(self, key: str) -> StoredOutcome:
+        """See ``IdempotencyRepository.get``."""
+        with service_busy_on_database_contention():
+            stored_hash, outcome = (
+                self._connection.execute(
+                    select(idempotency_keys.c.request_hash, idempotency_keys.c.outcome).where(
+                        idempotency_keys.c.key == key
+                    )
+                )
+                .tuples()
+                .one()
+            )
+        if outcome is None:
+            return StoredOutcome(request_hash=stored_hash, outcome=None)
+        return StoredOutcome(request_hash=stored_hash, outcome=_outcome_from_json(outcome))
+
+    def save_outcome(self, key: str, outcome: Outcome) -> None:
+        """See ``IdempotencyRepository.save_outcome``."""
+        with service_busy_on_database_contention():
+            self._connection.execute(
+                update(idempotency_keys)
+                .where(idempotency_keys.c.key == key)
+                .values(outcome=_outcome_to_json(outcome))
+            )
+
+
+class SqlFirmRepository:
+    """``FirmRepository`` on table ``firms``."""
+
+    def __init__(self, connection: Connection) -> None:
+        """Bind to the unit of work's connection."""
+        self._connection = connection
+
+    def lock_by_uuids(self, uuids: frozenset[UUID]) -> Mapping[UUID, Firm]:
+        """See ``FirmRepository.lock_by_uuids``."""
+        with service_busy_on_database_contention():
+            rows = self._connection.execute(
+                select(firms.c.id, firms.c.uuid, firms.c.balance_cents)
+                .where(firms.c.uuid.in_(uuids))
+                .order_by(firms.c.id)
+                .with_for_update()
+            ).tuples()
+            return {
+                firm_uuid: Firm(id=firm_id, uuid=firm_uuid, balance=Money(cents))
+                for firm_id, firm_uuid, cents in rows
+            }
+
+    def set_balances(self, new_balances: tuple[tuple[int, int], ...]) -> None:
+        """See ``FirmRepository.set_balances``."""
+        new = values(
+            column("id", BigInteger), column("cents", BigInteger), name="new_balances"
+        ).data(list(new_balances))
+        with service_busy_on_database_contention():
+            self._connection.execute(
+                update(firms).where(firms.c.id == new.c.id).values(balance_cents=new.c.cents)
+            )
+
+
+class SqlTransferRepository:
+    """``TransferRepository`` on tables ``bulk_payments``, ``payments``, ``ledger_entries``."""
+
+    def __init__(self, connection: Connection) -> None:
+        """Bind to the unit of work's connection."""
+        self._connection = connection
+
+    def add(self, plan: TransferPlan, idempotency_key: str) -> BulkPaymentResult:
+        """See ``TransferRepository.add``."""
+        with service_busy_on_database_contention():
+            # 1. The bulk payment: one ledger transaction, linked to the idempotency key.
+            bulk_id, bulk_uuid, created_at = (
+                self._connection.execute(
+                    insert(bulk_payments)
+                    .values(
+                        uuid=uuid4(),
+                        payer_firm_id=plan.payer.id,
+                        total_cents=plan.total.cents,
+                        idempotency_key=idempotency_key,
+                    )
+                    .returning(bulk_payments.c.id, bulk_payments.c.uuid, bulk_payments.c.created_at)
+                )
+                .tuples()
+                .one()
+            )
+            # 2. The payments, in request order (payee ids of the rows already locked).
+            payee_uuids = {order.payee_uuid for order in plan.orders}
+            firm_ids = dict(
+                self._connection.execute(
+                    select(firms.c.uuid, firms.c.id).where(firms.c.uuid.in_(payee_uuids))
+                )
+                .tuples()
+                .all()
+            )
+            payment_rows = [
+                {
+                    "payer_firm_id": plan.payer.id,
+                    "payee_firm_id": firm_ids[order.payee_uuid],
+                    "amount_cents": order.amount.cents,
+                    "description": order.description,
+                    "bulk_payment_id": bulk_id,
+                }
+                for order in plan.orders
+            ]
+            payment_ids = (
+                self._connection.execute(
+                    insert(payments).returning(payments.c.id, sort_by_parameter_order=True),
+                    payment_rows,
+                )
+                .scalars()
+                .all()
+            )
+            # 3. The ledger entries: one debit of -total, one credit per payment; they sum to zero.
+            debit = {
+                "bulk_payment_id": bulk_id,
+                "firm_id": plan.payer.id,
+                "payment_id": None,
+                "amount_cents": -plan.total.cents,
+            }
+            credits = [
+                {
+                    "bulk_payment_id": bulk_id,
+                    "firm_id": row["payee_firm_id"],
+                    "payment_id": payment_id,
+                    "amount_cents": row["amount_cents"],
+                }
+                for row, payment_id in zip(payment_rows, payment_ids, strict=True)
+            ]
+            self._connection.execute(insert(ledger_entries), [debit, *credits])
+        return BulkPaymentResult(
+            bulk_payment_id=bulk_uuid,
+            payer_uuid=plan.payer.uuid,
+            total=plan.total,
+            payments=tuple(
+                CreatedPayment(
+                    id=payment_id,
+                    payee_uuid=order.payee_uuid,
+                    amount=order.amount,
+                    description=order.description,
+                )
+                for order, payment_id in zip(plan.orders, payment_ids, strict=True)
+            ),
+            created_at=created_at.astimezone(UTC),
+        )
+"""``SqlUnitOfWork``: one request = one database transaction (``engine.begin()``-style).
+
+Entering checks out a pooled connection and begins a transaction; ``commit`` commits it;
+leaving the block without ``commit`` or with an exception rolls back and returns the connection.
+Pool timeouts and database timeouts surface as ``ServiceBusy``.
+"""
+
+from types import TracebackType
+from typing import Self
+
+from sqlalchemy import Connection, Engine, RootTransaction
+
+from firm_payments.infrastructure.repositories import (
+    SqlFirmRepository,
+    SqlIdempotencyRepository,
+    SqlTransferRepository,
+    service_busy_on_database_contention,
+)
+
+
+class SqlUnitOfWork:
+    """``UnitOfWork`` over a SQLAlchemy engine. Not reusable: create one per request.
+
+    The connection, the transaction and the repositories exist only between ``__enter__`` and
+    ``__exit__``; using a repository outside the block raises ``AttributeError``.
+    """
+
+    _connection: Connection
+    _transaction: RootTransaction
+    _firms: SqlFirmRepository
+    _transfers: SqlTransferRepository
+    _idempotency: SqlIdempotencyRepository
+
+    def __init__(self, engine: Engine) -> None:
+        """Keep the engine; no connection is taken until the block is entered."""
+        self._engine = engine
+
+    @property
+    def firms(self) -> SqlFirmRepository:
+        """Firm repository on this transaction's connection (only inside the block)."""
+        return self._firms
+
+    @property
+    def transfers(self) -> SqlTransferRepository:
+        """Transfer repository on this transaction's connection (only inside the block)."""
+        return self._transfers
+
+    @property
+    def idempotency(self) -> SqlIdempotencyRepository:
+        """Idempotency repository on this transaction's connection (only inside the block)."""
+        return self._idempotency
+
+    def __enter__(self) -> Self:
+        """Check out a connection and begin the transaction.
+
+        Raises:
+            ServiceBusy: no pooled connection within the pool timeout, or the database cannot
+                be reached.
+        """
+        with service_busy_on_database_contention():
+            self._connection = self._engine.connect()
+        self._transaction = self._connection.begin()
+        self._firms = SqlFirmRepository(self._connection)
+        self._transfers = SqlTransferRepository(self._connection)
+        self._idempotency = SqlIdempotencyRepository(self._connection)
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Roll back unless committed, release the connection; never suppress exceptions."""
+        try:
+            # Closing the root transaction rolls it back if it was not committed (no-op if it was).
+            self._transaction.close()
+        finally:
+            self._connection.close()
+
+    def commit(self) -> None:
+        """Commit the transaction."""
+        self._transaction.commit()
+"""Database engine with its connection pool and per-connection timeouts.
+
+Pool per instance (docs/architecture.md section 6): ``pool_size`` from settings,
+``max_overflow = 0``, ``pool_timeout = 2 s``, ``pool_pre_ping``. Every connection sets
+``lock_timeout = 2s``, ``statement_timeout = 5s`` and ``idle_in_transaction_session_timeout =
+10s`` through libpq ``options``. Isolation stays at the default READ COMMITTED.
+"""
+
+from typing import Final
+
+from sqlalchemy import Engine, create_engine, text
+from sqlalchemy.exc import OperationalError
+
+from firm_payments.infrastructure.config import Settings
+
+POOL_TIMEOUT_SECONDS: Final = 2
+LOCK_TIMEOUT: Final = "2s"
+STATEMENT_TIMEOUT: Final = "5s"
+IDLE_IN_TRANSACTION_SESSION_TIMEOUT: Final = "10s"
+
+
+def create_db_engine(settings: Settings) -> Engine:
+    """Create the SQLAlchemy engine (psycopg 3 driver) with the pool and timeouts above."""
+    timeouts = (
+        f"-c lock_timeout={LOCK_TIMEOUT}"
+        f" -c statement_timeout={STATEMENT_TIMEOUT}"
+        f" -c idle_in_transaction_session_timeout={IDLE_IN_TRANSACTION_SESSION_TIMEOUT}"
+    )
+    return create_engine(
+        settings.database_url,
+        pool_size=settings.db_pool_size,
+        max_overflow=0,
+        pool_timeout=POOL_TIMEOUT_SECONDS,
+        pool_pre_ping=True,
+        connect_args={"options": timeouts},
+    )
+
+
+def check_database(engine: Engine) -> bool:
+    """Return ``True`` if a trivial query succeeds, ``False`` if the database is unreachable.
+
+    Only database connectivity errors count as unreachable; other errors propagate.
+    """
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+    except OperationalError:
+        return False
+    return True
+"""Settings read from the environment (docs/architecture.md section 8).
+
+``DATABASE_URL`` is required and has no default: when it is missing or blank, start-up fails
+with a ``ConfigError`` naming the variable. Optional, non-secret settings with documented
+defaults: ``DB_POOL_SIZE`` (positive integer, default 10) and ``LOG_LEVEL`` (one of DEBUG, INFO,
+WARNING, ERROR; default INFO). An invalid optional value is an error too, never silently ignored.
+"""
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Final
+
+DEFAULT_DB_POOL_SIZE: Final = 10
+DEFAULT_LOG_LEVEL: Final = "INFO"
+LOG_LEVELS: Final = frozenset({"DEBUG", "INFO", "WARNING", "ERROR"})
+
+
+class ConfigError(Exception):
+    """Required configuration is missing or a value is invalid; the message names the variable.
+
+    The message never contains the value itself (it may be a secret).
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    """Validated service settings."""
+
+    database_url: str
+    db_pool_size: int
+    log_level: str
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str]) -> "Settings":
+        """Build settings from ``environ`` (normally ``os.environ``).
+
+        Raises:
+            ConfigError: ``DATABASE_URL`` missing or blank, or an optional value invalid.
+        """
+        database_url = environ.get("DATABASE_URL", "").strip()
+        if not database_url:
+            raise ConfigError("DATABASE_URL is required and must not be empty.")
+        pool_size = environ.get("DB_POOL_SIZE", str(DEFAULT_DB_POOL_SIZE))
+        if not re.fullmatch(r"[1-9][0-9]*", pool_size):
+            raise ConfigError("DB_POOL_SIZE must be a positive integer.")
+        log_level = environ.get("LOG_LEVEL", DEFAULT_LOG_LEVEL)
+        if log_level not in LOG_LEVELS:
+            raise ConfigError(f"LOG_LEVEL must be one of {', '.join(sorted(LOG_LEVELS))}.")
+        return cls(database_url=database_url, db_pool_size=int(pool_size), log_level=log_level)

@@ -1,0 +1,371 @@
+tests/unit/test_transfer_insufficient_funds.py:29:def test_denies_a_payer_with_100_dollars_paying_100_dollars_and_1_cent() -> None:
+tests/unit/test_transfer_insufficient_funds.py:45:def test_denies_when_only_the_sum_of_several_payments_exceeds_the_balance() -> None:
+tests/unit/test_transfer_insufficient_funds.py:60:def test_denies_when_payments_to_the_same_payee_together_exceed_the_balance() -> None:
+tests/unit/test_transfer_insufficient_funds.py:74:def test_denies_a_payer_with_a_zero_balance_paying_one_cent() -> None:
+tests/unit/test_transfer_insufficient_funds.py:85:def test_denies_the_largest_request_when_the_balance_is_one_cent_short() -> None:
+tests/unit/test_parse_command.py:85:def test_builds_the_command_with_exact_cents_uuids_and_descriptions_in_request_order() -> None:
+tests/unit/test_parse_command.py:114:def test_accepts_the_limits_of_amount_description_and_payment_count() -> None:
+tests/unit/test_parse_command.py:129:def test_accepts_a_500_character_description_of_multi_byte_characters() -> None:
+tests/unit/test_parse_command.py:136:def test_accepts_a_body_of_exactly_one_mebibyte() -> None:
+tests/unit/test_parse_command.py:151:@pytest.mark.parametrize(
+tests/unit/test_parse_command.py:159:def test_accepts_the_json_media_type_in_any_case_with_an_optional_utf8_charset(
+tests/unit/test_parse_command.py:169:@pytest.mark.parametrize(
+tests/unit/test_parse_command.py:180:def test_rejects_any_other_content_type_naming_the_header(content_type: str | None) -> None:
+tests/unit/test_parse_command.py:188:def test_content_type_issue_does_not_echo_the_received_value() -> None:
+tests/unit/test_parse_command.py:198:def test_rejects_a_body_one_byte_over_one_mebibyte_before_parsing_it() -> None:
+tests/unit/test_parse_command.py:208:def test_rejects_an_oversized_body_that_is_not_even_json_as_too_large() -> None:
+tests/unit/test_parse_command.py:215:@pytest.mark.parametrize(
+tests/unit/test_parse_command.py:223:def test_rejects_a_body_that_is_not_json(raw: bytes) -> None:
+tests/unit/test_parse_command.py:228:@pytest.mark.parametrize(
+tests/unit/test_parse_command.py:236:def test_rejects_a_json_root_that_is_not_an_object(raw: bytes) -> None:
+tests/unit/test_parse_command.py:343:@pytest.mark.parametrize(("body", "expected_fields"), SCHEMA_CASES)
+tests/unit/test_parse_command.py:344:def test_rejects_missing_null_wrong_typed_unknown_and_out_of_limit_fields(
+tests/unit/test_parse_command.py:361:@pytest.mark.parametrize("value", MALFORMED_UUIDS)
+tests/unit/test_parse_command.py:362:def test_rejects_a_malformed_payer_uuid(value: str) -> None:
+tests/unit/test_parse_command.py:367:@pytest.mark.parametrize("value", MALFORMED_UUIDS)
+tests/unit/test_parse_command.py:368:def test_rejects_a_malformed_payee_uuid(value: str) -> None:
+tests/unit/test_parse_command.py:385:@pytest.mark.parametrize("amount", AMOUNT_STRINGS)
+tests/unit/test_parse_command.py:386:def test_rejects_an_invalid_amount_string_naming_the_payment_with_the_contract_issue(
+tests/unit/test_parse_command.py:398:def test_reports_every_invalid_amount_in_payment_order() -> None:
+tests/unit/test_parse_command.py:410:@pytest.mark.parametrize(
+tests/unit/test_parse_command.py:417:def test_rejects_a_description_that_is_only_whitespace(description: str) -> None:
+tests/unit/test_parse_command.py:424:@pytest.mark.parametrize(
+tests/unit/test_parse_command.py:431:def test_rejects_a_description_containing_a_nul_character(description: str) -> None:
+tests/unit/test_parse_command.py:444:def test_rejects_a_nul_character_in_the_description_of_the_second_payment() -> None:
+tests/unit/test_parse_command.py:451:def test_nul_description_issue_is_a_fixed_text_that_does_not_echo_the_input() -> None:
+tests/unit/test_parse_command.py:462:def test_reports_an_invalid_amount_and_a_blank_description_in_payment_order() -> None:
+tests/unit/test_parse_command.py:472:def test_no_issue_echoes_the_rejected_values() -> None:
+tests/unit/test_parse_command.py:500:def test_amount_issue_does_not_echo_the_rejected_amount() -> None:
+tests/unit/test_result_response.py:34:def test_created_at_is_rendered_in_utc_whatever_the_input_time_zone() -> None:
+tests/unit/test_result_response.py:49:def test_small_amounts_and_large_ids_are_rendered_exactly() -> None:
+tests/unit/test_transfer.py:32:def test_plans_the_sample_request_with_the_balances_from_the_task() -> None:
+tests/unit/test_transfer.py:46:def test_payer_may_spend_its_whole_balance_and_ends_at_zero() -> None:
+tests/unit/test_transfer.py:65:def test_several_payments_to_the_same_payee_credit_their_sum_once_per_firm() -> None:
+tests/unit/test_transfer.py:82:def test_new_balances_are_sorted_by_firm_id_whatever_the_request_order() -> None:
+tests/unit/test_transfer.py:102:def test_a_single_payment_of_one_cent_is_planned() -> None:
+tests/unit/test_transfer.py:115:def test_a_payee_may_reach_exactly_the_balance_limit() -> None:
+tests/unit/test_transfer.py:126:def test_an_accepted_plan_conserves_money() -> None:
+tests/unit/test_transfer.py:136:def test_a_plan_is_immutable() -> None:
+tests/unit/test_money.py:25:@pytest.mark.parametrize(
+tests/unit/test_money.py:34:def test_parses_the_task_amounts_into_exact_cents(text: str, cents: int) -> None:
+tests/unit/test_money.py:44:@pytest.mark.parametrize(
+tests/unit/test_money.py:65:def test_parses_valid_amounts_with_zero_one_or_two_decimals(text: str, cents: int) -> None:
+tests/unit/test_money.py:70:def test_service_limits_have_the_documented_values() -> None:
+tests/unit/test_money.py:77:@pytest.mark.parametrize(
+tests/unit/test_money.py:100:def test_formats_cents_as_dollars_with_exactly_two_decimals(cents: int, text: str) -> None:
+tests/unit/test_money.py:108:@pytest.mark.parametrize(
+tests/unit/test_money.py:111:def test_formatting_a_parsed_amount_keeps_its_value(text: str) -> None:
+tests/unit/test_money.py:118:def test_money_is_immutable() -> None:
+tests/unit/test_money_rejections.py:78:@pytest.mark.parametrize("text", AC5_STRING_AMOUNTS)
+tests/unit/test_money_rejections.py:79:def test_rejects_every_string_amount_listed_in_ac5(text: str) -> None:
+tests/unit/test_money_rejections.py:84:@pytest.mark.parametrize("text", MORE_REJECTED_AMOUNTS)
+tests/unit/test_money_rejections.py:85:def test_rejects_amounts_that_break_the_documented_format(text: str) -> None:
+tests/unit/test_money_rejections.py:91:@pytest.mark.parametrize("text", ABOVE_MAXIMUM)
+tests/unit/test_money_rejections.py:92:def test_rejects_amounts_above_one_billion_dollars(text: str) -> None:
+tests/unit/test_transfer_business_denials.py:57:def test_denies_a_payer_that_does_not_exist() -> None:
+tests/unit/test_transfer_business_denials.py:71:def test_denies_a_payee_that_does_not_exist() -> None:
+tests/unit/test_transfer_business_denials.py:81:def test_denies_a_request_whose_last_payee_does_not_exist() -> None:
+tests/unit/test_transfer_business_denials.py:91:def test_lists_every_unknown_firm_sorted_and_without_duplicates() -> None:
+tests/unit/test_transfer_business_denials.py:109:def test_lists_only_the_unknown_payees_when_the_payer_exists() -> None:
+tests/unit/test_transfer_business_denials.py:122:def test_denies_a_payer_paying_itself() -> None:
+tests/unit/test_transfer_business_denials.py:134:def test_denies_the_whole_request_when_one_of_several_payments_goes_to_the_payer() -> None:
+tests/unit/test_transfer_business_denials.py:144:def test_payer_with_the_limit_balance_paying_itself_is_a_self_payment() -> None:
+tests/unit/test_transfer_business_denials.py:158:def test_denies_a_payment_that_pushes_the_payee_one_cent_over_the_limit() -> None:
+tests/unit/test_transfer_business_denials.py:172:def test_accepts_a_payment_that_brings_the_payee_exactly_to_the_limit() -> None:
+tests/unit/test_transfer_business_denials.py:186:def test_denies_one_cent_to_a_payee_already_at_the_limit() -> None:
+tests/unit/test_transfer_business_denials.py:196:def test_sums_several_credits_to_one_payee_against_the_limit() -> None:
+tests/unit/test_transfer_business_denials.py:210:def test_accepts_several_credits_that_sum_exactly_to_the_limit() -> None:
+tests/unit/test_transfer_business_denials.py:220:def test_the_limit_uses_the_payees_current_balance_not_only_the_credit() -> None:
+tests/unit/test_transfer_business_denials.py:230:def test_reports_the_first_over_limit_payee_in_request_order() -> None:
+tests/unit/test_transfer_business_denials.py:246:def test_reports_the_first_over_limit_payee_in_request_order_when_paid_in_reverse() -> None:
+tests/unit/test_transfer_business_denials.py:259:@pytest.mark.parametrize(
+tests/unit/test_transfer_business_denials.py:313:def test_the_first_failing_check_wins_when_a_request_breaks_several_rules(
+tests/unit/test_transfer_business_denials.py:334:@pytest.mark.parametrize(
+tests/unit/test_transfer_business_denials.py:343:def test_a_denied_plan_leaves_the_given_firms_unchanged(
+tests/integration/test_sql_unit_of_work_insufficient_funds.py:59:@pytest.mark.timeout(30)
+tests/integration/test_sql_unit_of_work_insufficient_funds.py:60:def test_a_saved_denial_is_read_back_as_an_equal_denial(
+tests/integration/test_sql_unit_of_work_insufficient_funds.py:80:@pytest.mark.timeout(30)
+tests/integration/test_sql_unit_of_work_insufficient_funds.py:81:def test_use_case_denies_100_dollars_and_1_cent_and_stores_only_the_denial(
+tests/integration/test_sql_unit_of_work_insufficient_funds.py:119:@pytest.mark.timeout(60)
+tests/integration/test_sql_unit_of_work_insufficient_funds.py:120:def test_concurrent_requests_never_spend_more_than_the_payer_balance(
+tests/unit/test_settings.py:33:def test_only_database_url_given_uses_the_documented_defaults() -> None:
+tests/unit/test_settings.py:38:@pytest.mark.parametrize(
+tests/unit/test_settings.py:47:def test_explicit_optional_settings_are_used(
+tests/unit/test_settings.py:56:def test_unrelated_variables_are_ignored() -> None:
+tests/unit/test_settings.py:66:@pytest.mark.parametrize(
+tests/unit/test_settings.py:75:def test_missing_or_blank_database_url_fails_naming_the_variable(environ: dict[str, str]) -> None:
+tests/unit/test_settings.py:81:@pytest.mark.parametrize(
+tests/unit/test_settings.py:96:def test_invalid_optional_value_fails_naming_the_variable_but_not_the_value(
+tests/unit/test_settings.py:117:def test_service_refuses_to_start_without_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
+tests/unit/test_settings.py:146:def test_service_logs_at_the_configured_level_and_above_to_stderr_in_the_log_format(
+tests/unit/test_make_bulk_payment_replay.py:72:@pytest.mark.parametrize(
+tests/unit/test_make_bulk_payment_replay.py:79:def test_same_key_and_same_request_returns_the_stored_outcome_and_writes_nothing(
+tests/unit/test_make_bulk_payment_replay.py:99:@pytest.mark.parametrize(
+tests/unit/test_make_bulk_payment_replay.py:106:def test_same_key_with_another_request_raises_a_conflict_and_writes_nothing(
+tests/unit/test_make_bulk_payment.py:104:def test_accepted_request_writes_the_planned_transfer_saves_the_result_and_commits_once(
+tests/unit/test_make_bulk_payment.py:128:def test_lock_covers_the_payer_and_each_distinct_payee_once(
+tests/unit/test_make_bulk_payment.py:144:def test_failure_while_writing_propagates_and_nothing_is_committed(
+tests/unit/test_make_bulk_payment.py:164:@pytest.mark.parametrize(
+tests/unit/test_make_bulk_payment.py:193:def test_denied_request_saves_the_denial_commits_and_writes_nothing(
+tests/unit/test_make_bulk_payment.py:220:@pytest.mark.parametrize(
+tests/unit/test_make_bulk_payment.py:234:def test_maps_each_business_denial_to_its_code_and_fixed_message(
+tests/unit/test_make_bulk_payment.py:242:@pytest.mark.parametrize(
+tests/unit/test_make_bulk_payment.py:250:def test_still_refuses_to_map_an_error_that_is_not_a_business_denial(error: DomainError) -> None:
+tests/unit/test_make_bulk_payment.py:259:def test_request_hash_is_a_sha256_hex_digest() -> None:
+tests/unit/test_make_bulk_payment.py:267:def test_request_hash_is_the_same_for_equal_requests_built_separately() -> None:
+tests/unit/test_make_bulk_payment.py:278:def test_request_hash_ignores_the_idempotency_key() -> None:
+tests/unit/test_make_bulk_payment.py:285:@pytest.mark.parametrize(
+tests/unit/test_make_bulk_payment.py:327:def test_request_hash_changes_when_any_part_of_the_request_changes(
+tests/unit/test_make_bulk_payment.py:334:def test_request_hash_does_not_confuse_field_boundaries() -> None:
+tests/integration/test_sql_unit_of_work_happy_path.py:132:@pytest.mark.timeout(30)
+tests/integration/test_sql_unit_of_work_happy_path.py:133:def test_claim_returns_true_for_a_new_key_and_false_once_it_is_taken(
+tests/integration/test_sql_unit_of_work_happy_path.py:156:@pytest.mark.timeout(30)
+tests/integration/test_sql_unit_of_work_happy_path.py:157:def test_lock_by_uuids_returns_existing_firms_in_id_order_and_skips_unknown_ones(
+tests/integration/test_sql_unit_of_work_happy_path.py:174:@pytest.mark.timeout(30)
+tests/integration/test_sql_unit_of_work_happy_path.py:175:def test_lock_by_uuids_holds_row_locks_until_the_transaction_ends(
+tests/integration/test_sql_unit_of_work_happy_path.py:196:@pytest.mark.timeout(30)
+tests/integration/test_sql_unit_of_work_happy_path.py:197:def test_accepted_transfer_writes_payments_ledger_and_balances_in_one_transaction(
+tests/integration/test_sql_unit_of_work_happy_path.py:259:@pytest.mark.timeout(30)
+tests/integration/test_sql_unit_of_work_happy_path.py:260:def test_result_created_at_is_the_stored_creation_time_of_the_bulk_payment(
+tests/integration/test_sql_unit_of_work_happy_path.py:278:@pytest.mark.timeout(30)
+tests/integration/test_sql_unit_of_work_happy_path.py:279:def test_saved_outcome_is_read_back_as_an_equal_result_with_its_request_hash(
+tests/integration/test_sql_unit_of_work_happy_path.py:307:@pytest.mark.timeout(30)
+tests/integration/test_sql_unit_of_work_happy_path.py:308:def test_leaving_the_unit_of_work_without_commit_persists_nothing(
+tests/integration/test_sql_unit_of_work_happy_path.py:326:@pytest.mark.timeout(30)
+tests/integration/test_sql_unit_of_work_happy_path.py:327:def test_an_exception_inside_the_unit_of_work_rolls_back_and_propagates(
+tests/integration/test_idempotency_key_claim_concurrency.py:54:@pytest.mark.timeout(30)
+tests/integration/test_idempotency_key_claim_concurrency.py:55:def test_second_claim_of_a_key_waits_for_the_first_and_inserts_nothing_after_its_commit(
+tests/integration/test_idempotency_key_claim_concurrency.py:78:@pytest.mark.timeout(30)
+tests/integration/test_idempotency_key_claim_concurrency.py:79:def test_second_claim_of_a_key_wins_it_when_the_first_transaction_rolls_back(
+tests/integration/test_migrations.py:37:def test_migration_history_is_linear_with_the_single_head_0001(alembic_config: Config) -> None:
+tests/integration/test_migrations.py:45:@pytest.mark.timeout(60)
+tests/integration/test_migrations.py:46:def test_upgrade_downgrade_upgrade_round_trip_restores_the_full_schema(
+tests/integration/test_migrations.py:90:def test_migrations_refuse_to_run_without_the_owner_url(
+tests/integration/test_reconcile.py:110:@pytest.mark.timeout(60)
+tests/integration/test_reconcile.py:111:def test_consistent_history_passes_every_check_and_reconcile_writes_nothing(
+tests/integration/test_reconcile.py:133:@pytest.mark.timeout(30)
+tests/integration/test_reconcile.py:134:def test_empty_database_is_consistent(app_engine: Engine) -> None:
+tests/integration/test_reconcile.py:142:@pytest.mark.timeout(60)
+tests/integration/test_reconcile.py:143:def test_balance_moved_without_ledger_entries_is_reported_for_both_firms_in_id_order(
+tests/integration/test_reconcile.py:173:@pytest.mark.timeout(60)
+tests/integration/test_reconcile.py:174:def test_balance_raised_without_ledger_entry_breaks_the_firm_and_the_total(
+tests/integration/test_reconcile.py:194:@pytest.mark.timeout(60)
+tests/integration/test_reconcile.py:195:def test_unbalanced_ledger_entry_is_reported_for_its_firm_and_its_bulk_payment(
+tests/integration/test_reconcile.py:228:@pytest.mark.timeout(60)
+tests/integration/test_reconcile.py:229:def test_debit_that_differs_from_the_bulk_payment_total_is_reported(
+tests/integration/test_reconcile.py:255:@pytest.mark.timeout(60)
+tests/integration/test_reconcile.py:256:def test_script_exits_0_on_a_consistent_database(
+tests/integration/test_reconcile.py:267:@pytest.mark.timeout(60)
+tests/integration/test_reconcile.py:268:def test_script_exits_1_and_prints_every_mismatch(
+tests/integration/test_reconcile.py:295:@pytest.mark.timeout(30)
+tests/integration/test_reconcile.py:296:def test_script_exits_2_and_names_the_variable_when_database_url_is_missing(
+tests/integration/test_reconcile.py:307:@pytest.mark.timeout(30)
+tests/integration/test_reconcile.py:308:def test_script_exits_2_with_one_line_on_stderr_when_the_database_is_unreachable(
+tests/integration/test_schema_constraints.py:135:@pytest.mark.parametrize("cents", [0, MAX_BALANCE_CENTS])
+tests/integration/test_schema_constraints.py:136:def test_firm_accepts_balance_and_opening_balance_at_the_bounds(
+tests/integration/test_schema_constraints.py:149:@pytest.mark.parametrize("cents", [-1, MAX_BALANCE_CENTS + 1])
+tests/integration/test_schema_constraints.py:150:@pytest.mark.parametrize(
+tests/integration/test_schema_constraints.py:157:def test_firm_rejects_balance_outside_the_bounds_and_writes_nothing(
+tests/integration/test_schema_constraints.py:174:def test_debit_that_would_make_a_balance_negative_is_rejected_and_balance_is_unchanged(
+tests/integration/test_schema_constraints.py:197:def test_credit_that_would_exceed_the_balance_limit_is_rejected_and_balance_is_unchanged(
+tests/integration/test_schema_constraints.py:223:def test_firm_uuid_is_unique(owner_conn: Connection, db_rejects: DbRejects) -> None:
+tests/integration/test_schema_constraints.py:238:def test_firm_uuid_matches_regardless_of_letter_case(owner_conn: Connection) -> None:
+tests/integration/test_schema_constraints.py:257:@pytest.mark.parametrize(
+tests/integration/test_schema_constraints.py:261:def test_idempotency_key_accepts_the_designed_alphabet_up_to_64_characters(
+tests/integration/test_schema_constraints.py:273:@pytest.mark.parametrize(
+tests/integration/test_schema_constraints.py:277:def test_idempotency_key_rejects_empty_too_long_and_foreign_characters(
+tests/integration/test_schema_constraints.py:296:def test_idempotency_key_is_the_primary_key(owner_conn: Connection, db_rejects: DbRejects) -> None:
+tests/integration/test_schema_constraints.py:319:@pytest.mark.parametrize("total", [0, -1])
+tests/integration/test_schema_constraints.py:320:def test_bulk_payment_rejects_a_total_that_is_not_positive(
+tests/integration/test_schema_constraints.py:346:def test_bulk_payment_accepts_a_total_of_one_cent(owner_conn: Connection) -> None:
+tests/integration/test_schema_constraints.py:357:def test_one_idempotency_key_links_to_at_most_one_bulk_payment(
+tests/integration/test_schema_constraints.py:384:def test_bulk_payment_uuid_is_unique(owner_conn: Connection, db_rejects: DbRejects) -> None:
+tests/integration/test_schema_constraints.py:406:@pytest.mark.parametrize("amount", [1, MAX_PAYMENT_CENTS])
+tests/integration/test_schema_constraints.py:407:def test_payment_accepts_amounts_within_the_bounds(owner_conn: Connection, amount: int) -> None:
+tests/integration/test_schema_constraints.py:420:@pytest.mark.parametrize("amount", [0, -1, -MAX_PAYMENT_CENTS, MAX_PAYMENT_CENTS + 1])
+tests/integration/test_schema_constraints.py:421:def test_payment_rejects_amounts_outside_the_bounds_and_writes_nothing(
+tests/integration/test_schema_constraints.py:448:@pytest.mark.parametrize("description", ["x", "é" * 500])
+tests/integration/test_schema_constraints.py:449:def test_payment_accepts_descriptions_of_1_to_500_characters(
+tests/integration/test_schema_constraints.py:464:@pytest.mark.parametrize("description", ["", "x" * 501, "é" * 501])
+tests/integration/test_schema_constraints.py:465:def test_payment_rejects_an_empty_or_too_long_description(
+tests/integration/test_schema_constraints.py:486:def test_payment_rejects_a_firm_paying_itself(
+tests/integration/test_schema_constraints.py:510:def test_firm_referenced_by_a_payment_cannot_be_deleted(
+tests/integration/test_schema_constraints.py:529:def test_ledger_entry_rejects_a_zero_amount_and_writes_nothing(
+tests/integration/test_seed.py:41:@pytest.mark.timeout(60)
+tests/integration/test_seed.py:42:def test_seed_creates_the_three_sample_firms_with_their_balances(
+tests/integration/test_seed.py:54:@pytest.mark.timeout(60)
+tests/integration/test_seed.py:55:def test_seed_is_re_runnable_and_never_overwrites_existing_firms(
+tests/integration/test_seed.py:78:@pytest.mark.timeout(60)
+tests/integration/test_seed.py:79:def test_seed_moves_the_identity_past_the_sample_ids(
+tests/integration/test_idempotent_replay.py:72:@pytest.mark.timeout(30)
+tests/integration/test_idempotent_replay.py:73:def test_repeated_accepted_request_returns_the_first_result_and_moves_money_once(
+tests/integration/test_idempotent_replay.py:101:@pytest.mark.timeout(30)
+tests/integration/test_idempotent_replay.py:102:def test_repeated_denied_request_returns_the_stored_denial_even_after_the_payer_got_funds(
+tests/integration/test_idempotent_replay.py:132:@pytest.mark.timeout(30)
+tests/integration/test_idempotent_replay.py:133:@pytest.mark.parametrize(
+tests/integration/test_idempotent_replay.py:140:def test_same_key_with_another_request_is_a_conflict_and_changes_nothing(
+tests/integration/test_idempotent_replay.py:176:@pytest.mark.timeout(90)
+tests/integration/test_idempotent_replay.py:177:def test_concurrent_identical_requests_with_one_key_move_money_exactly_once(
+tests/integration/test_check_database.py:20:@pytest.mark.timeout(30)
+tests/integration/test_check_database.py:21:def test_reachable_database_is_reported_as_reachable(service_engine: "ServiceEngine") -> None:
+tests/integration/test_check_database.py:26:@pytest.mark.timeout(30)
+tests/integration/test_check_database.py:27:def test_unreachable_database_is_reported_as_unreachable_without_raising(
+tests/integration/test_sql_unit_of_work_business_denials.py:95:@pytest.mark.timeout(30)
+tests/integration/test_sql_unit_of_work_business_denials.py:96:def test_unknown_payer_is_denied_and_only_the_key_is_stored(
+tests/integration/test_sql_unit_of_work_business_denials.py:114:@pytest.mark.timeout(30)
+tests/integration/test_sql_unit_of_work_business_denials.py:115:def test_unknown_payee_is_denied_and_only_the_key_is_stored(
+tests/integration/test_sql_unit_of_work_business_denials.py:129:@pytest.mark.timeout(30)
+tests/integration/test_sql_unit_of_work_business_denials.py:130:def test_request_whose_last_payee_does_not_exist_records_nothing(
+tests/integration/test_sql_unit_of_work_business_denials.py:158:@pytest.mark.timeout(30)
+tests/integration/test_sql_unit_of_work_business_denials.py:159:def test_self_payment_is_denied_and_only_the_key_is_stored(
+tests/integration/test_sql_unit_of_work_business_denials.py:178:@pytest.mark.timeout(30)
+tests/integration/test_sql_unit_of_work_business_denials.py:179:def test_payee_pushed_one_cent_over_the_limit_is_denied_and_only_the_key_is_stored(
+tests/integration/test_sql_unit_of_work_business_denials.py:198:@pytest.mark.timeout(30)
+tests/integration/test_sql_unit_of_work_business_denials.py:199:def test_payee_may_reach_exactly_the_limit_on_the_database(
+tests/integration/test_sql_unit_of_work_business_denials.py:223:@pytest.mark.timeout(60)
+tests/integration/test_sql_unit_of_work_business_denials.py:224:def test_concurrent_credits_never_push_a_payee_over_the_limit(
+tests/integration/test_table_definitions_mirror_migrations.py:19:def test_tables_module_defines_exactly_the_designed_tables() -> None:
+tests/integration/test_table_definitions_mirror_migrations.py:30:@pytest.mark.parametrize("name", sorted(tables.metadata.tables))
+tests/integration/test_table_definitions_mirror_migrations.py:31:def test_table_definition_matches_the_migrated_columns(
+tests/integration/test_table_definitions_mirror_migrations.py:49:@pytest.mark.parametrize("name", sorted(tables.metadata.tables))
+tests/integration/test_table_definitions_mirror_migrations.py:50:def test_table_definition_matches_the_migrated_keys(
+tests/integration/test_failed_bulk_payment_leaves_no_partial_writes.py:151:@pytest.mark.timeout(30)
+tests/integration/test_failed_bulk_payment_leaves_no_partial_writes.py:152:def test_failure_after_payments_and_ledger_were_inserted_rolls_back_everything(
+tests/integration/test_failed_bulk_payment_leaves_no_partial_writes.py:199:@pytest.mark.timeout(30)
+tests/integration/test_failed_bulk_payment_leaves_no_partial_writes.py:200:def test_failure_after_the_accepted_outcome_was_saved_rolls_back_everything(
+tests/integration/test_failed_bulk_payment_leaves_no_partial_writes.py:222:@pytest.mark.timeout(30)
+tests/integration/test_failed_bulk_payment_leaves_no_partial_writes.py:223:def test_failure_after_a_denial_was_saved_leaves_the_key_free(
+tests/integration/test_ledger_append_only_and_grants.py:129:@pytest.mark.parametrize(
+tests/integration/test_ledger_append_only_and_grants.py:136:def test_owner_cannot_update_or_delete_a_ledger_entry_and_the_entry_is_unchanged(
+tests/integration/test_ledger_append_only_and_grants.py:176:@pytest.mark.parametrize(
+tests/integration/test_ledger_append_only_and_grants.py:179:def test_role_has_exactly_the_designed_table_privileges(
+tests/integration/test_ledger_append_only_and_grants.py:198:def test_app_writes_a_balanced_transfer_with_only_its_grants(
+tests/integration/test_ledger_append_only_and_grants.py:218:@pytest.mark.parametrize(
+tests/integration/test_ledger_append_only_and_grants.py:230:def test_app_is_denied_everything_outside_its_grants(
+tests/integration/test_ledger_append_only_and_grants.py:241:def test_app_cannot_change_or_remove_its_own_ledger_entries(
+tests/api/test_service_busy.py:59:@pytest.mark.timeout(30)
+tests/api/test_service_busy.py:60:def test_busy_database_gets_503_service_busy_with_retry_after_one_second(
+tests/api/test_request_logging.py:96:@pytest.mark.timeout(60)
+tests/api/test_request_logging.py:97:def test_accepted_request_logs_one_line_with_its_key_and_bulk_payment_id_but_no_body(
+tests/api/test_request_logging.py:138:@pytest.mark.timeout(60)
+tests/api/test_request_logging.py:139:def test_replayed_201_logs_the_original_bulk_payment_id(
+tests/api/test_request_logging.py:166:@pytest.mark.timeout(60)
+tests/api/test_request_logging.py:167:def test_denied_request_logs_its_key_and_no_bulk_payment_id(
+tests/api/test_request_logging.py:189:@pytest.mark.timeout(30)
+tests/api/test_request_logging.py:190:def test_malformed_idempotency_key_is_not_logged(
+tests/api/test_request_logging.py:213:@pytest.mark.timeout(30)
+tests/api/test_request_logging.py:214:def test_logged_path_has_no_query_string(
+tests/api/test_request_logging.py:235:@pytest.mark.timeout(30)
+tests/api/test_request_logging.py:236:def test_request_that_fails_unexpectedly_is_logged_with_status_500(
+tests/api/test_bulk_payments_validation.py:170:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_validation.py:171:@pytest.mark.parametrize(
+tests/api/test_bulk_payments_validation.py:179:def test_invalid_amount_string_in_the_last_payment_gets_400_and_nothing_changes(
+tests/api/test_bulk_payments_validation.py:205:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_validation.py:206:@pytest.mark.parametrize("amount", AC5_AMOUNT_TYPES)
+tests/api/test_bulk_payments_validation.py:207:def test_amount_that_is_not_a_short_string_gets_400_and_nothing_changes(
+tests/api/test_bulk_payments_validation.py:246:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_validation.py:247:@pytest.mark.parametrize(("mutate", "expected_fields"), AC6_CASES)
+tests/api/test_bulk_payments_validation.py:248:def test_invalid_request_gets_400_naming_the_field_and_nothing_changes(
+tests/api/test_bulk_payments_validation.py:266:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_validation.py:267:@pytest.mark.parametrize(
+tests/api/test_bulk_payments_validation.py:274:def test_wrong_content_type_gets_400_naming_the_header_and_nothing_changes(
+tests/api/test_bulk_payments_validation.py:284:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_validation.py:285:def test_description_containing_nul_gets_400_and_nothing_changes(
+tests/api/test_bulk_payments_validation.py:299:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_validation.py:300:def test_several_invalid_fields_are_all_named_in_body_order(
+tests/api/test_bulk_payments_validation.py:317:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_validation.py:318:def test_400_body_never_echoes_rejected_values(
+tests/api/test_bulk_payments_validation.py:360:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_validation.py:361:def test_json_media_type_in_any_case_with_utf8_charset_is_accepted(
+tests/api/test_bulk_payments_validation.py:377:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_validation.py:378:def test_body_of_exactly_one_mebibyte_is_accepted(
+tests/api/test_bulk_payments_validation.py:392:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_validation.py:393:def test_one_thousand_payments_are_accepted(
+tests/api/test_bulk_payments_validation.py:421:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_validation.py:422:def test_largest_amount_and_longest_description_are_accepted_and_stored_as_sent(
+tests/api/test_bulk_payments_idempotency.py:58:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_idempotency.py:59:@pytest.mark.parametrize("same_bytes", [True, False], ids=["same body", "same parsed body"])
+tests/api/test_bulk_payments_idempotency.py:60:def test_repeated_request_gets_the_first_201_body_again_and_money_moves_once(
+tests/api/test_bulk_payments_idempotency.py:87:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_idempotency.py:88:def test_repeated_denied_request_gets_the_same_422_body_and_nothing_changes(
+tests/api/test_bulk_payments_idempotency.py:112:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_idempotency.py:113:def test_key_reused_with_another_body_gets_409_and_nothing_changes(
+tests/integration/test_concurrency_and_timeouts.py:100:@pytest.mark.timeout(120)
+tests/integration/test_concurrency_and_timeouts.py:101:def test_fifty_concurrent_100_dollar_requests_from_1000_dollars_pay_exactly_ten(
+tests/integration/test_concurrency_and_timeouts.py:144:@pytest.mark.timeout(120)
+tests/integration/test_concurrency_and_timeouts.py:145:def test_concurrent_transfers_in_opposite_directions_all_finish_and_balances_agree(
+tests/integration/test_concurrency_and_timeouts.py:183:@pytest.mark.timeout(120)
+tests/integration/test_concurrency_and_timeouts.py:184:def test_requests_listing_shared_payees_in_opposite_orders_never_deadlock(
+tests/integration/test_concurrency_and_timeouts.py:218:@pytest.mark.timeout(60)
+tests/integration/test_concurrency_and_timeouts.py:219:def test_payer_row_locked_elsewhere_gets_service_busy_after_the_lock_timeout(
+tests/integration/test_concurrency_and_timeouts.py:257:@pytest.mark.timeout(60)
+tests/integration/test_concurrency_and_timeouts.py:258:def test_exhausted_connection_pool_gets_service_busy_and_nothing_changes(
+tests/integration/test_concurrency_and_timeouts.py:280:@pytest.mark.timeout(60)
+tests/integration/test_concurrency_and_timeouts.py:281:def test_unreachable_database_gets_service_busy(
+tests/integration/test_concurrency_and_timeouts.py:300:@pytest.mark.timeout(30)
+tests/integration/test_concurrency_and_timeouts.py:301:def test_service_connections_carry_the_lock_statement_and_idle_timeouts(
+tests/api/test_bulk_payments_business_denials.py:38:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_business_denials.py:39:def test_unknown_payer_gets_422_unknown_firm_and_nothing_changes(
+tests/api/test_bulk_payments_business_denials.py:56:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_business_denials.py:57:def test_unknown_payee_gets_422_unknown_firm_and_nothing_changes(
+tests/api/test_bulk_payments_business_denials.py:71:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_business_denials.py:72:def test_unknown_payer_and_unknown_payee_get_422_unknown_firm(
+tests/api/test_bulk_payments_business_denials.py:86:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_business_denials.py:87:def test_request_whose_last_payee_does_not_exist_records_nothing(
+tests/api/test_bulk_payments_business_denials.py:111:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_business_denials.py:112:def test_unknown_payee_wins_over_insufficient_funds(
+tests/api/test_bulk_payments_business_denials.py:142:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_business_denials.py:143:@pytest.mark.parametrize("payments", SELF_PAYMENT_CASES)
+tests/api/test_bulk_payments_business_denials.py:144:def test_payment_to_the_payer_itself_gets_422_self_payment_and_nothing_changes(
+tests/api/test_bulk_payments_business_denials.py:176:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_business_denials.py:177:@pytest.mark.parametrize("payments", BALANCE_LIMIT_CASES)
+tests/api/test_bulk_payments_business_denials.py:178:def test_payee_pushed_over_the_balance_limit_gets_422_and_nothing_changes(
+tests/api/test_bulk_payments_business_denials.py:201:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_business_denials.py:202:def test_payee_brought_exactly_to_the_balance_limit_gets_201(
+tests/api/test_bulk_payments_business_denials.py:221:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_business_denials.py:222:def test_denials_never_reveal_uuids_balances_or_amounts(
+tests/api/test_bulk_payments_insufficient_funds.py:46:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_insufficient_funds.py:47:@pytest.mark.parametrize(("payer_cents", "payments"), AC2_CASES)
+tests/api/test_bulk_payments_insufficient_funds.py:48:def test_payer_without_enough_funds_gets_422_and_nothing_changes(
+tests/api/test_bulk_payments_insufficient_funds.py:71:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_insufficient_funds.py:72:def test_422_body_does_not_reveal_the_balance_or_the_total(
+tests/api/test_bulk_payments_insufficient_funds.py:86:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_insufficient_funds.py:87:def test_after_a_denial_the_payer_can_still_pay_exactly_its_balance(
+tests/api/test_routing_errors.py:45:@pytest.mark.timeout(30)
+tests/api/test_routing_errors.py:46:def test_unknown_path_gets_404_with_the_not_found_error_body(client_for: "ClientFor") -> None:
+tests/api/test_routing_errors.py:60:@pytest.mark.timeout(30)
+tests/api/test_routing_errors.py:61:@pytest.mark.parametrize(
+tests/api/test_routing_errors.py:68:def test_unsupported_method_gets_405_with_the_method_not_allowed_body_and_the_allow_header(
+tests/api/test_internal_errors.py:216:@pytest.mark.timeout(30)
+tests/api/test_internal_errors.py:217:@pytest.mark.parametrize(
+tests/api/test_internal_errors.py:224:def test_unexpected_failure_gets_500_with_the_fixed_body_and_no_internals(
+tests/api/test_internal_errors.py:238:@pytest.mark.timeout(30)
+tests/api/test_internal_errors.py:239:def test_unexpected_failure_is_logged_on_the_server_with_its_exception(
+tests/api/test_internal_errors.py:261:@pytest.mark.timeout(30)
+tests/api/test_internal_errors.py:262:def test_unexpected_failure_does_not_escape_the_app_and_is_logged_once(
+tests/api/test_internal_errors.py:284:@pytest.mark.timeout(30)
+tests/api/test_internal_errors.py:285:def test_400_still_wins_over_storage_failure_because_validation_runs_first(
+tests/api/test_internal_errors.py:302:@pytest.mark.timeout(60)
+tests/api/test_internal_errors.py:303:def test_real_database_error_gets_500_without_sql_and_leaves_no_writes_and_the_key_free(
+tests/api/test_bulk_payments_happy_path.py:86:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_happy_path.py:87:def test_sample_request_from_the_task_is_accepted_with_the_expected_balances(
+tests/api/test_bulk_payments_happy_path.py:173:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_happy_path.py:174:def test_payer_with_100_dollars_paying_exactly_100_dollars_ends_at_zero(
+tests/api/test_bulk_payments_happy_path.py:202:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_happy_path.py:203:def test_amounts_from_the_task_are_stored_as_exact_cents_and_echoed_with_two_decimals(
+tests/api/test_bulk_payments_happy_path.py:245:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_happy_path.py:246:def test_payer_and_payee_uuids_are_accepted_in_upper_case_and_returned_in_lower_case(
+tests/api/test_bulk_payments_happy_path.py:270:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_happy_path.py:271:@pytest.mark.parametrize(
+tests/api/test_bulk_payments_happy_path.py:278:def test_accepts_every_key_of_the_allowed_alphabet_up_to_64_characters(
+tests/api/test_bulk_payments_happy_path.py:293:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_happy_path.py:294:@pytest.mark.parametrize(
+tests/api/test_bulk_payments_happy_path.py:305:def test_rejects_a_missing_or_malformed_idempotency_key_with_400_and_writes_nothing(
+tests/api/test_bulk_payments_happy_path.py:332:@pytest.mark.timeout(60)
+tests/api/test_bulk_payments_happy_path.py:333:def test_rejected_key_error_does_not_echo_the_key(
+tests/api/test_health.py:43:@pytest.mark.timeout(30)
+tests/api/test_health.py:44:def test_health_answers_200_ok_when_the_database_is_reachable(client_for: "ClientFor") -> None:
+tests/api/test_health.py:57:@pytest.mark.timeout(30)
+tests/api/test_health.py:58:def test_health_answers_503_service_busy_when_the_database_is_not_reachable(
+tests/api/test_health.py:93:@pytest.mark.timeout(30)
+tests/api/test_health.py:94:def test_service_built_from_the_environment_reaches_the_database(

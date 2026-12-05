@@ -1,0 +1,194 @@
+[project]
+name = "firm-payments"
+version = "1.0.0"
+description = "Bulk payments between firms: all or nothing, safe across load-balanced instances."
+requires-python = "==3.13.*"
+dependencies = [
+    "alembic>=1.16,<2",
+    "fastapi>=0.115,<1",
+    "psycopg[binary]>=3.2,<4",
+    "pydantic>=2.9,<3",
+    "sqlalchemy>=2.0,<2.1",
+    "uvicorn>=0.30,<1",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.27,<1",
+    "import-linter>=2.1,<3",
+    "mutmut>=3.2,<4",
+    "mypy>=1.13",
+    "pip-audit>=2.7,<3",
+    "pytest>=8.3",
+    "pytest-cov>=6.0",
+    "pytest-timeout>=2.3,<3",
+    "ruff>=0.8",
+]
+# Locust for the load tests (PROJECT.md -> Load tests); installed only in the `load` image target.
+load = [
+    "locust>=2.32,<3",
+]
+
+[tool.uv]
+# Not built or installed as a distribution: `src` is put on the import path instead
+# (PYTHONPATH in Docker, `pythonpath` for pytest), so no build backend is needed and mutmut
+# tests its mutated copy rather than an installed package.
+package = false
+default-groups = ["dev"]
+
+# --- Alembic (migrations run as the database owner, see migrations/env.py) -----------------
+[tool.alembic]
+script_location = "%(here)s/migrations"
+file_template = "%%(rev)s_%%(slug)s"
+
+# --- Lint and format ---------------------------------------------------------------------
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+src = ["src", "tests"]
+extend-exclude = ["mutants", "vendor", ".claude", "ai-logs"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",   # pycodestyle
+    "F",        # pyflakes
+    "I",        # isort
+    "N",        # pep8-naming
+    "UP",       # pyupgrade
+    "B",        # bugbear
+    "S",        # bandit security rules
+    "SIM",      # simplify
+    "C4",       # comprehensions
+    "PT",       # pytest style
+    "RET",      # return statements
+    "ARG",      # unused arguments
+    "BLE",      # blind except
+    "DTZ",      # naive datetimes
+    "T20",      # print statements
+    "PL",       # pylint subset
+    "RUF",      # ruff-specific
+]
+ignore = [
+    "PLR0913",  # use cases and repositories may take several explicit parameters
+    "N818",     # error names are fixed by docs/architecture.md (InsufficientFunds, ...)
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "PLR2004", "ARG001"]
+"autotests/**" = ["S101", "PLR2004"]
+"loadtests/**" = ["S311"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+# --- Types -------------------------------------------------------------------------------
+[tool.mypy]
+python_version = "3.13"
+strict = true
+mypy_path = "src"
+packages = ["firm_payments"]
+plugins = ["pydantic.mypy"]
+warn_unreachable = true
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
+
+# --- Architecture (CLAUDE.md section 2, docs/architecture.md section 2) -------------------
+[tool.importlinter]
+root_package = "firm_payments"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Layers: interface | infrastructure -> application -> domain"
+type = "layers"
+layers = [
+    "firm_payments.interface | firm_payments.infrastructure",
+    "firm_payments.application",
+    "firm_payments.domain",
+]
+ignore_imports = []
+
+[[tool.importlinter.contracts]]
+name = "Interface and infrastructure are independent"
+type = "independence"
+modules = [
+    "firm_payments.interface",
+    "firm_payments.infrastructure",
+]
+
+[[tool.importlinter.contracts]]
+name = "Domain imports only the standard library"
+type = "forbidden"
+source_modules = ["firm_payments.domain"]
+forbidden_modules = [
+    "fastapi",
+    "starlette",
+    "pydantic",
+    "sqlalchemy",
+    "psycopg",
+    "alembic",
+    "uvicorn",
+    "firm_payments.application",
+    "firm_payments.infrastructure",
+    "firm_payments.interface",
+    "firm_payments.main",
+]
+
+[[tool.importlinter.contracts]]
+name = "Application does not import frameworks or drivers"
+type = "forbidden"
+source_modules = ["firm_payments.application"]
+forbidden_modules = [
+    "fastapi",
+    "starlette",
+    "pydantic",
+    "sqlalchemy",
+    "psycopg",
+    "alembic",
+    "uvicorn",
+    "firm_payments.infrastructure",
+    "firm_payments.interface",
+    "firm_payments.main",
+]
+
+# --- Tests and coverage ------------------------------------------------------------------
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["src"]
+norecursedirs = [".*", "vendor", "mutants", "ai-logs", "docs", "migrations", "scripts"]
+addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
+# Every test gets a timeout (CLAUDE.md section 3); concurrent tests may set a lower one.
+timeout = 60
+markers = [
+    "integration: needs the real PostgreSQL test database (TEST_DATABASE_URL)",
+    "concurrency: runs operations in parallel against the real database",
+]
+filterwarnings = ["error"]
+
+[tool.coverage.run]
+branch = true
+source = ["firm_payments"]
+
+[tool.coverage.report]
+# 100 % is enforced for the domain layer only (make gate / make coverage; owner, 2026-12-04).
+show_missing = true
+skip_covered = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "if __name__ == .__main__.:",
+    "^\\s*\\.\\.\\.$",
+]
+
+# --- Mutation testing (PROJECT.md -> Commands -> Mutation) --------------------------------
+[tool.mutmut]
+# The whole package is copied into mutants/ (so tests can import every layer); only the
+# domain is mutated (CLAUDE.md section 3).
+source_paths = ["src/"]
+only_mutate = [
+    "src/firm_payments/domain/*",
+]
+pytest_add_cli_args_test_selection = ["tests/"]
+also_copy = ["migrations/", "scripts/"]

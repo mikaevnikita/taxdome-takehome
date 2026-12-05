@@ -1,0 +1,13 @@
+# Glob patterns (relative to the repo root) of interface files the implementer may not modify.
+# Filled in by the main agent at the end of the `scaffold` phase, from docs/architecture.md.
+# One pattern per line; '#' starts a comment. Example:
+# src/app/application/ports.py
+src/firm_payments/domain/errors.py
+src/firm_payments/domain/firm.py
+src/firm_payments/application/dto.py
+src/firm_payments/application/ports.py
+src/firm_payments/interface/schemas.py
+src/firm_payments/infrastructure/tables.py
+migrations/*
+api/openapi.yaml
+scripts/db-init/*

@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.coverage
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+mutants/
+.mutmut-cache
+.claude/settings.local.json
+.coverage.*
+coverage.xml
+
+# Raw load-test output (loadtests/run.sh default LOAD_OUT_DIR)
+docs/loadtests/results/

@@ -1,0 +1,723 @@
+=== src/firm_payments/interface/__init__.py
+     1	"""Interface layer: HTTP routes, request/response schemas from api/openapi.yaml, error mapping."""
+=== src/firm_payments/interface/errors.py
+     1	"""Central mapping of exceptions and outcomes to HTTP status codes and the stable error body.
+     2	
+     3	Mapping (api/openapi.yaml):
+     4	- ``InvalidRequest`` -> 400 ``invalid_request`` with ``details``;
+     5	- ``Denial`` outcome -> 422 with the denial code;
+     6	- ``IdempotencyConflict`` -> 409 ``idempotency_key_conflict``;
+     7	- ``ServiceBusy`` -> 503 ``service_busy`` with ``Retry-After: 1``;
+     8	- Starlette ``HTTPException`` raised by routing: 404 -> ``not_found``, 405 ->
+     9	  ``method_not_allowed`` with the ``Allow`` header kept; any other status (not raised by this
+    10	  application) -> 500 ``internal_error`` (fail closed); ``exc.detail`` is never echoed;
+    11	- any other exception -> 500 ``internal_error`` with ``INTERNAL_ERROR_MESSAGE``, answered by
+    12	  the ``log_request`` middleware (interface/routes.py), which catches every exception the
+    13	  handlers here did not take; the exception is logged once on the server only and does not
+    14	  escape the application.
+    15	Responses never contain tracebacks, exception text, SQL or driver messages.
+    16	"""
+    17	
+    18	from http import HTTPStatus
+    19	from typing import Final
+    20	
+    21	from fastapi import FastAPI, Request
+    22	from fastapi.responses import JSONResponse
+    23	from pydantic import ValidationError
+    24	from starlette.exceptions import HTTPException
+    25	
+    26	from firm_payments.application.dto import Denial
+    27	from firm_payments.application.make_bulk_payment import IdempotencyConflict
+    28	from firm_payments.application.ports import ServiceBusy
+    29	from firm_payments.interface.schemas import ErrorBody, ErrorCode, ErrorDetail, ErrorResponse
+    30	
+    31	INVALID_REQUEST_MESSAGE: Final = "The request is invalid."
+    32	CONFLICT_MESSAGE: Final = "This Idempotency-Key was already used with a different request."
+    33	SERVICE_BUSY_MESSAGE: Final = (
+    34	    "The service is busy. Retry the request with the same Idempotency-Key."
+    35	)
+    36	DATABASE_UNREACHABLE_MESSAGE: Final = "The database is not reachable."
+    37	INTERNAL_ERROR_MESSAGE: Final = "Internal server error."
+    38	NOT_FOUND_MESSAGE: Final = "The requested resource was not found."
+    39	METHOD_NOT_ALLOWED_MESSAGE: Final = "The method is not allowed for this resource."
+    40	RETRY_AFTER_SECONDS: Final = 1
+    41	
+    42	BODY_FIELD: Final = "body"
+    43	"""Field path for errors of the whole body (invalid JSON, a root that is not an object)."""
+    44	OTHER_ISSUE: Final = "is invalid"
+    45	"""Issue text for a Pydantic error type not listed in ``VALIDATION_ISSUES``."""
+    46	VALIDATION_ISSUES: Final[dict[str, str]] = {
+    47	    "json_invalid": "must be valid JSON",
+    48	    "model_type": "must be a JSON object",
+    49	    "missing": "is required",
+    50	    "extra_forbidden": "is not a known field",
+    51	    "string_type": "must be a string",
+    52	    "string_pattern_mismatch": "must be a hyphenated hexadecimal UUID",
+    53	    "string_too_short": "must not be empty",
+    54	    "string_too_long": "is longer than allowed",
+    55	    "list_type": "must be an array",
+    56	    "too_short": "must contain at least one item",
+    57	    "too_long": "contains more items than allowed",
+    58	}
+    59	"""Fixed issue texts by Pydantic error type; they never contain the input or library text."""
+    60	
+    61	
+    62	class InvalidRequest(Exception):
+    63	    """The request breaks the contract (HTTP 400); ``details`` name the offending inputs."""
+    64	
+    65	    def __init__(self, details: tuple[ErrorDetail, ...]) -> None:
+    66	        super().__init__("invalid request")
+    67	        self.details = details
+    68	
+    69	
+    70	def error_response(
+    71	    status_code: int,
+    72	    code: ErrorCode,
+    73	    message: str,
+    74	    details: tuple[ErrorDetail, ...] | None = None,
+    75	    headers: dict[str, str] | None = None,
+    76	) -> JSONResponse:
+    77	    """Build a JSON response with the contract's ``Error`` body (``details`` omitted if None)."""
+    78	    body = ErrorResponse(
+    79	        error=ErrorBody(
+    80	            code=code,
+    81	            message=message,
+    82	            details=None if details is None else list(details),
+    83	        )
+    84	    )
+    85	    return JSONResponse(
+    86	        status_code=status_code,
+    87	        content=body.model_dump(mode="json", exclude_none=True),
+    88	        headers=headers,
+    89	    )
+    90	
+    91	
+    92	def denial_response(denial: Denial) -> JSONResponse:
+    93	    """Build the 422 response for a business ``denial``: its code and message, no ``details``."""
+    94	    return error_response(422, denial.code, denial.message)
+    95	
+    96	
+    97	def validation_details(error: ValidationError) -> tuple[ErrorDetail, ...]:
+    98	    """Turn Pydantic errors into details with contract field paths (``payments[2].amount``).
+    99	
+   100	    Locations become paths: keys joined by ``.``, list indexes as ``[i]``; the empty location
+   101	    (invalid JSON, a root that is not an object) becomes ``body``. Unknown fields are named by
+   102	    their own path (``memo``, ``payments[1].memo``). Issues are short fixed texts from
+   103	    ``VALIDATION_ISSUES``; input values and Pydantic messages are never echoed. Details keep
+   104	    Pydantic's order, which is the order of the fields in the body.
+   105	    """
+   106	    return tuple(
+   107	        ErrorDetail(
+   108	            field=field_path(item["loc"]),
+   109	            issue=VALIDATION_ISSUES.get(item["type"], OTHER_ISSUE),
+   110	        )
+   111	        for item in error.errors(include_url=False, include_context=False, include_input=False)
+   112	    )
+   113	
+   114	
+   115	def field_path(location: tuple[int | str, ...]) -> str:
+   116	    """Render a Pydantic location as a contract path, e.g. ``("payments", 2, "amount")`` ->
+   117	    ``payments[2].amount``; the empty location is ``body``."""
+   118	    if not location:
+   119	        return BODY_FIELD
+   120	    path = ""
+   121	    for part in location:
+   122	        if isinstance(part, int):
+   123	            path += f"[{part}]"
+   124	        elif path:
+   125	            path += f".{part}"
+   126	        else:
+   127	            path = part
+   128	    return path
+   129	
+   130	
+   131	def install_error_handlers(app: FastAPI) -> None:
+   132	    """Register the handlers for the 400, 409, 503 and routing (404, 405) exceptions of the
+   133	    module docstring on ``app``; any other exception is answered by the ``log_request``
+   134	    middleware."""
+   135	
+   136	    @app.exception_handler(InvalidRequest)
+   137	    async def invalid_request(_request: Request, exc: InvalidRequest) -> JSONResponse:
+   138	        """400 ``invalid_request`` with the details carried by the exception."""
+   139	        return error_response(400, "invalid_request", INVALID_REQUEST_MESSAGE, exc.details)
+   140	
+   141	    @app.exception_handler(IdempotencyConflict)
+   142	    async def idempotency_conflict(_request: Request, _exc: IdempotencyConflict) -> JSONResponse:
+   143	        """409 ``idempotency_key_conflict`` with ``CONFLICT_MESSAGE``; no ``details``."""
+   144	        return error_response(409, "idempotency_key_conflict", CONFLICT_MESSAGE)
+   145	
+   146	    @app.exception_handler(ServiceBusy)
+   147	    async def service_busy(_request: Request, _exc: ServiceBusy) -> JSONResponse:
+   148	        """503 ``service_busy``, ``SERVICE_BUSY_MESSAGE``, ``Retry-After: 1``; no ``details``.
+   149	
+   150	        Nothing was written and the key was not consumed, so the client may retry with it.
+   151	        """
+   152	        return error_response(
+   153	            503,
+   154	            "service_busy",
+   155	            SERVICE_BUSY_MESSAGE,
+   156	            headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
+   157	        )
+   158	
+   159	    @app.exception_handler(HTTPException)
+   160	    async def routing_error(_request: Request, exc: HTTPException) -> JSONResponse:
+   161	        """404 ``not_found`` or 405 ``method_not_allowed`` (keeping ``Allow``); no ``details``.
+   162	
+   163	        Only routing raises ``HTTPException`` here; any other status fails closed as 500
+   164	        ``internal_error``. ``exc.detail`` is never echoed.
+   165	        """
+   166	        if exc.status_code == HTTPStatus.NOT_FOUND:
+   167	            return error_response(HTTPStatus.NOT_FOUND, "not_found", NOT_FOUND_MESSAGE)
+   168	        if exc.status_code == HTTPStatus.METHOD_NOT_ALLOWED:
+   169	            headers = None if exc.headers is None else dict(exc.headers)
+   170	            return error_response(
+   171	                HTTPStatus.METHOD_NOT_ALLOWED,
+   172	                "method_not_allowed",
+   173	                METHOD_NOT_ALLOWED_MESSAGE,
+   174	                headers=headers,
+   175	            )
+   176	        return error_response(500, "internal_error", INTERNAL_ERROR_MESSAGE)
+=== src/firm_payments/interface/routes.py
+     1	"""HTTP routes: ``POST /v1/bulk-payments`` and ``GET /health`` (api/openapi.yaml).
+     2	
+     3	``POST /v1/bulk-payments`` reads the raw body, rejects a non-``application/json`` content type
+     4	or a body over ``MAX_BODY_BYTES`` before parsing, validates the ``Idempotency-Key`` header and
+     5	the body (``BulkPaymentRequest``), builds a ``MakeBulkPaymentCommand`` and runs the synchronous
+     6	use case in Starlette's thread pool. Status: 201 result, 422 denial, 400 invalid, 409 conflict,
+     7	503 busy, 500 internal. One log line per request: method, path, status, duration, idempotency
+     8	key, bulk payment id; never the body.
+     9	
+    10	The use case and the database check are taken from ``app.state`` (set by ``build_http_app``).
+    11	"""
+    12	
+    13	import logging
+    14	import re
+    15	import time
+    16	from collections.abc import AsyncIterator, Awaitable, Callable
+    17	from contextlib import asynccontextmanager
+    18	from datetime import UTC
+    19	from typing import Final
+    20	from uuid import UUID
+    21	
+    22	from fastapi import APIRouter, FastAPI, Request
+    23	from fastapi.concurrency import run_in_threadpool
+    24	from fastapi.responses import JSONResponse, Response
+    25	from pydantic import ValidationError
+    26	
+    27	from firm_payments.application.dto import BulkPaymentResult, Denial, MakeBulkPaymentCommand
+    28	from firm_payments.application.make_bulk_payment import MakeBulkPayment
+    29	from firm_payments.domain.errors import InvalidAmount
+    30	from firm_payments.domain.money import Money, format_amount, parse_amount
+    31	from firm_payments.domain.transfer import PaymentOrder
+    32	from firm_payments.interface.errors import (
+    33	    BODY_FIELD,
+    34	    DATABASE_UNREACHABLE_MESSAGE,
+    35	    INTERNAL_ERROR_MESSAGE,
+    36	    InvalidRequest,
+    37	    denial_response,
+    38	    error_response,
+    39	    install_error_handlers,
+    40	    validation_details,
+    41	)
+    42	from firm_payments.interface.schemas import (
+    43	    IDEMPOTENCY_KEY_PATTERN,
+    44	    BulkPaymentRequest,
+    45	    BulkPaymentResponse,
+    46	    ErrorDetail,
+    47	    HealthResponse,
+    48	    PaymentOut,
+    49	)
+    50	
+    51	MAX_BODY_BYTES: Final = 1_048_576
+    52	"""Largest accepted request body: 1 MiB."""
+    53	
+    54	IDEMPOTENCY_KEY_HEADER: Final = "Idempotency-Key"
+    55	IDEMPOTENCY_KEY_ISSUE: Final = "required; 1 to 64 characters from A-Z, a-z, 0-9, '_' and '-'"
+    56	"""Fixed issue text for a missing or malformed key; the received value is never echoed."""
+    57	JSON_CONTENT_TYPE: Final = "application/json"
+    58	JSON_CHARSET_PARAMETER: Final = "charset=utf-8"
+    59	"""The only media type parameter accepted with ``application/json`` (compared lower-cased)."""
+    60	CONTENT_TYPE_HEADER: Final = "Content-Type"
+    61	CONTENT_TYPE_ISSUE: Final = "must be application/json, optionally with charset=utf-8"
+    62	BODY_TOO_LARGE_ISSUE: Final = "must be at most 1 MiB"
+    63	BLANK_DESCRIPTION_ISSUE: Final = "must not be only whitespace"
+    64	NUL_DESCRIPTION_ISSUE: Final = "must not contain the NUL character (U+0000)"
+    65	"""PostgreSQL ``text`` cannot store NUL, so it is rejected as input instead of failing in the DB."""
+    66	
+    67	REQUEST_LOGGER_NAME: Final = "firm_payments.requests"
+    68	"""Logger of the one-line-per-request outcome log (``log_request``)."""
+    69	
+    70	request_logger = logging.getLogger(REQUEST_LOGGER_NAME)
+    71	logger = logging.getLogger(__name__)
+    72	
+    73	router = APIRouter()
+    74	
+    75	
+    76	def parse_command(
+    77	    body: bytes,
+    78	    content_type: str | None,
+    79	    idempotency_key: str | None,
+    80	) -> MakeBulkPaymentCommand:
+    81	    """Validate the raw request parts and build the use-case command.
+    82	
+    83	    Checks run in this order, each stage stopping the request with its own details: the
+    84	    idempotency key; the content type (``is_json_content_type``); the body size (at most
+    85	    ``MAX_BODY_BYTES``, checked before parsing); JSON syntax and the ``BulkPaymentRequest``
+    86	    schema (``validation_details``); then, per payment in index order, the amount
+    87	    (``parse_amount``, contract issue text) and the description: only whitespace (Unicode spaces
+    88	    included) or containing NUL (U+0000) is rejected, at most one detail per description.
+    89	    Descriptions are otherwise kept exactly as sent.
+    90	
+    91	    Raises:
+    92	        InvalidRequest: with one detail per offending input.
+    93	    """
+    94	    if idempotency_key is None or not re.fullmatch(IDEMPOTENCY_KEY_PATTERN, idempotency_key):
+    95	        raise InvalidRequest(
+    96	            (ErrorDetail(field=IDEMPOTENCY_KEY_HEADER, issue=IDEMPOTENCY_KEY_ISSUE),)
+    97	        )
+    98	    if not is_json_content_type(content_type):
+    99	        raise InvalidRequest((ErrorDetail(field=CONTENT_TYPE_HEADER, issue=CONTENT_TYPE_ISSUE),))
+   100	    if len(body) > MAX_BODY_BYTES:
+   101	        raise InvalidRequest((ErrorDetail(field=BODY_FIELD, issue=BODY_TOO_LARGE_ISSUE),))
+   102	    try:
+   103	        request = BulkPaymentRequest.model_validate_json(body)
+   104	    except ValidationError as error:
+   105	        raise InvalidRequest(validation_details(error)) from None
+   106	    details: list[ErrorDetail] = []
+   107	    amounts: list[Money] = []
+   108	    for index, payment in enumerate(request.payments):
+   109	        try:
+   110	            amounts.append(parse_amount(payment.amount))
+   111	        except InvalidAmount as error:
+   112	            details.append(ErrorDetail(field=f"payments[{index}].amount", issue=error.reason))
+   113	        if not payment.description.strip():
+   114	            details.append(
+   115	                ErrorDetail(field=f"payments[{index}].description", issue=BLANK_DESCRIPTION_ISSUE)
+   116	            )
+   117	        elif "\x00" in payment.description:
+   118	            details.append(
+   119	                ErrorDetail(field=f"payments[{index}].description", issue=NUL_DESCRIPTION_ISSUE)
+   120	            )
+   121	    if details:
+   122	        raise InvalidRequest(tuple(details))
+   123	    return MakeBulkPaymentCommand(
+   124	        idempotency_key=idempotency_key,
+   125	        payer_uuid=UUID(request.payer_firm_uuid),
+   126	        orders=tuple(
+   127	            PaymentOrder(
+   128	                payee_uuid=UUID(payment.payee_firm_uuid),
+   129	                amount=amount,
+   130	                description=payment.description,
+   131	            )
+   132	            for payment, amount in zip(request.payments, amounts, strict=True)
+   133	        ),
+   134	    )
+   135	
+   136	
+   137	def is_json_content_type(content_type: str | None) -> bool:
+   138	    """Tell whether ``content_type`` is JSON in UTF-8 (owner decision 2026-12-04).
+   139	
+   140	    The media type must be ``application/json`` and the only allowed parameter is
+   141	    ``charset=utf-8``, with or without a space after ``;``; both are compared case-insensitively.
+   142	    A missing header, another media type, charset or any other parameter is rejected.
+   143	    """
+   144	    if content_type is None:
+   145	        return False
+   146	    media_type, separator, parameters = content_type.partition(";")
+   147	    if media_type.strip().lower() != JSON_CONTENT_TYPE:
+   148	        return False
+   149	    return not separator or parameters.strip().lower() == JSON_CHARSET_PARAMETER
+   150	
+   151	
+   152	def result_response(result: BulkPaymentResult) -> JSONResponse:
+   153	    """Build the 201 response for an accepted ``result`` (contract ``BulkPaymentResult``).
+   154	
+   155	    Amounts are formatted with ``format_amount`` (always two decimals), uuids as lowercase
+   156	    hyphenated strings, payments in request order, ``created_at`` as ISO 8601 in UTC. Used for a
+   157	    new result and for a replayed one alike.
+   158	    """
+   159	    body = BulkPaymentResponse(
+   160	        bulk_payment_id=str(result.bulk_payment_id),
+   161	        payer_firm_uuid=str(result.payer_uuid),
+   162	        total=format_amount(result.total),
+   163	        payments=[
+   164	            PaymentOut(
+   165	                id=payment.id,
+   166	                payee_firm_uuid=str(payment.payee_uuid),
+   167	                amount=format_amount(payment.amount),
+   168	                description=payment.description,
+   169	            )
+   170	            for payment in result.payments
+   171	        ],
+   172	        created_at=result.created_at.astimezone(UTC),
+   173	    )
+   174	    return JSONResponse(status_code=201, content=body.model_dump(mode="json"))
+   175	
+   176	
+   177	@router.post("/v1/bulk-payments", status_code=201)
+   178	async def post_bulk_payment(request: Request) -> JSONResponse:
+   179	    """Make a bulk payment, all or nothing (operation ``makeBulkPayment``)."""
+   180	    command = parse_command(
+   181	        await request.body(),
+   182	        request.headers.get("content-type"),
+   183	        request.headers.get(IDEMPOTENCY_KEY_HEADER),
+   184	    )
+   185	    use_case: MakeBulkPayment = request.app.state.make_bulk_payment
+   186	    outcome = await run_in_threadpool(use_case.execute, command)
+   187	    if isinstance(outcome, Denial):
+   188	        return denial_response(outcome)
+   189	    request.state.bulk_payment_id = str(outcome.bulk_payment_id)  # for ``log_request``
+   190	    return result_response(outcome)
+   191	
+   192	
+   193	@router.get("/health")
+   194	async def get_health(request: Request) -> JSONResponse:
+   195	    """Return 200 ``{"status": "ok"}`` if the database is reachable, else 503 ``service_busy``."""
+   196	    check_database: Callable[[], bool] = request.app.state.check_database
+   197	    if await run_in_threadpool(check_database):
+   198	        return JSONResponse(status_code=200, content=HealthResponse(status="ok").model_dump())
+   199	    return error_response(503, "service_busy", DATABASE_UNREACHABLE_MESSAGE)
+   200	
+   201	
+   202	async def log_request(
+   203	    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+   204	) -> Response:
+   205	    """HTTP middleware: log exactly one INFO line on ``request_logger`` per request (NFR-8).
+   206	
+   207	    The record carries these attributes (``extra``), also rendered in the message:
+   208	    ``method``, ``path`` (no query string), ``status`` (int), ``duration_ms`` (float),
+   209	    ``idempotency_key`` (the header value only if it matches ``IDEMPOTENCY_KEY_PATTERN``, else
+   210	    ``None``, so untrusted text never reaches the log) and ``bulk_payment_id`` (the uuid string
+   211	    of an accepted or replayed 201 result, read from ``request.state.bulk_payment_id`` set by the
+   212	    route; ``None`` otherwise). Never logs the request or response body or any other header.
+   213	    An exception escaping ``call_next`` (one no handler in interface/errors.py took) is logged
+   214	    once at ERROR with its traceback on ``logger`` and answered here with the fixed 500
+   215	    ``internal_error`` body (no exception text); the outcome line then has status 500 and the
+   216	    exception does not escape the application, so the server does not log it a second time.
+   217	    """
+   218	    started = time.perf_counter()
+   219	    try:
+   220	        response = await call_next(request)
+   221	    except Exception:
+   222	        logger.exception("Unhandled exception while handling a request")
+   223	        response = error_response(500, "internal_error", INTERNAL_ERROR_MESSAGE)
+   224	    _log_outcome(request, response.status_code, started)
+   225	    return response
+   226	
+   227	
+   228	def _log_outcome(request: Request, status: int, started: float) -> None:
+   229	    """Write the one outcome line of ``log_request`` (see there for the attributes)."""
+   230	    key = request.headers.get(IDEMPOTENCY_KEY_HEADER)
+   231	    if key is not None and not re.fullmatch(IDEMPOTENCY_KEY_PATTERN, key):
+   232	        key = None
+   233	    outcome = {
+   234	        "method": request.method,
+   235	        "path": request.url.path,
+   236	        "status": status,
+   237	        "duration_ms": (time.perf_counter() - started) * 1000,
+   238	        "idempotency_key": key,
+   239	        "bulk_payment_id": getattr(request.state, "bulk_payment_id", None),
+   240	    }
+   241	    request_logger.info(
+   242	        "%(method)s %(path)s %(status)d %(duration_ms).1fms "
+   243	        "idempotency_key=%(idempotency_key)s bulk_payment_id=%(bulk_payment_id)s",
+   244	        outcome,
+   245	        extra=outcome,
+   246	    )
+   247	
+   248	
+   249	def build_http_app(
+   250	    make_bulk_payment: MakeBulkPayment,
+   251	    check_database: Callable[[], bool],
+   252	    on_shutdown: Callable[[], None],
+   253	) -> FastAPI:
+   254	    """Create the FastAPI application with the routes, the central error handlers and the
+   255	    ``log_request`` middleware.
+   256	
+   257	    ``on_shutdown`` runs when the application stops (e.g. to close the connection pool).
+   258	    Interactive docs are disabled; the contract is api/openapi.yaml.
+   259	    """
+   260	
+   261	    @asynccontextmanager
+   262	    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+   263	        try:
+   264	            yield
+   265	        finally:
+   266	            on_shutdown()
+   267	
+   268	    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+   269	    app.state.make_bulk_payment = make_bulk_payment
+   270	    app.state.check_database = check_database
+   271	    app.include_router(router)
+   272	    install_error_handlers(app)
+   273	    app.middleware("http")(log_request)
+   274	    return app
+=== src/firm_payments/interface/schemas.py
+     1	"""Request and response models mirroring api/openapi.yaml (declarations only).
+     2	
+     3	Request models are strict (no type coercion: JSON numbers, booleans and ``null`` are rejected
+     4	where a string is expected) and forbid unknown fields. They check structure, types, lengths,
+     5	list sizes and the UUID and amount string shapes; checks that need code (amount conversion and
+     6	bounds, description not only whitespace) happen when the route builds the command.
+     7	All models are frozen.
+     8	"""
+     9	
+    10	from datetime import datetime
+    11	from typing import Annotated, Final, Literal
+    12	
+    13	from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+    14	
+    15	UUID_PATTERN: Final = (
+    16	    r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+    17	)
+    18	IDEMPOTENCY_KEY_PATTERN: Final = r"^[A-Za-z0-9_-]{1,64}$"
+    19	AMOUNT_MAX_LENGTH: Final = 13
+    20	DESCRIPTION_MAX_LENGTH: Final = 500
+    21	PAYMENTS_MAX_ITEMS: Final = 1000
+    22	
+    23	UuidString = Annotated[str, StringConstraints(pattern=UUID_PATTERN)]
+    24	"""A hyphenated UUID string in either letter case (contract schema ``Uuid``)."""
+    25	
+    26	AmountIn = Annotated[str, StringConstraints(max_length=AMOUNT_MAX_LENGTH)]
+    27	"""Input amount string (contract ``AmountIn``); format and bounds are checked by parse_amount."""
+    28	
+    29	Description = Annotated[str, StringConstraints(min_length=1, max_length=DESCRIPTION_MAX_LENGTH)]
+    30	"""1..500 characters (contract ``Description``); "not only whitespace" is checked by the route."""
+    31	
+    32	ErrorCode = Literal[
+    33	    "invalid_request",
+    34	    "unknown_firm",
+    35	    "self_payment",
+    36	    "insufficient_funds",
+    37	    "balance_limit_exceeded",
+    38	    "idempotency_key_conflict",
+    39	    "service_busy",
+    40	    "internal_error",
+    41	    "not_found",
+    42	    "method_not_allowed",
+    43	]
+    44	"""Every error code of the contract's ``Error`` schema."""
+    45	
+    46	
+    47	class _StrictRequest(BaseModel):
+    48	    """Base of request models: strict types, unknown fields rejected, immutable."""
+    49	
+    50	    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+    51	
+    52	
+    53	class _Response(BaseModel):
+    54	    """Base of response models: unknown fields rejected, immutable."""
+    55	
+    56	    model_config = ConfigDict(extra="forbid", frozen=True)
+    57	
+    58	
+    59	class PaymentIn(_StrictRequest):
+    60	    """One payment of a bulk payment request (contract ``PaymentIn``)."""
+    61	
+    62	    amount: AmountIn
+    63	    payee_firm_uuid: UuidString
+    64	    description: Description
+    65	
+    66	
+    67	class BulkPaymentRequest(_StrictRequest):
+    68	    """Body of ``POST /v1/bulk-payments`` (contract ``BulkPaymentRequest``)."""
+    69	
+    70	    payer_firm_uuid: UuidString
+    71	    payments: Annotated[list[PaymentIn], Field(min_length=1, max_length=PAYMENTS_MAX_ITEMS)]
+    72	
+    73	
+    74	class PaymentOut(_Response):
+    75	    """One created payment in a 201 response (contract ``PaymentOut``)."""
+    76	
+    77	    id: int
+    78	    payee_firm_uuid: str
+    79	    amount: str
+    80	    description: str
+    81	
+    82	
+    83	class BulkPaymentResponse(_Response):
+    84	    """Body of a 201 response (contract ``BulkPaymentResult``); payments in request order."""
+    85	
+    86	    bulk_payment_id: str
+    87	    payer_firm_uuid: str
+    88	    total: str
+    89	    payments: list[PaymentOut]
+    90	    created_at: datetime
+    91	
+    92	
+    93	class ErrorDetail(_Response):
+    94	    """One offending input of a 400 response, e.g. ``payments[2].amount``."""
+    95	
+    96	    field: str
+    97	    issue: str
+    98	
+    99	
+   100	class ErrorBody(_Response):
+   101	    """The ``error`` object of every non-2xx response; ``details`` only for 400."""
+   102	
+   103	    code: ErrorCode
+   104	    message: str
+   105	    details: list[ErrorDetail] | None = None
+   106	
+   107	
+   108	class ErrorResponse(_Response):
+   109	    """Body of every non-2xx response (contract ``Error``); serialise without ``None`` fields."""
+   110	
+   111	    error: ErrorBody
+   112	
+   113	
+   114	class HealthResponse(_Response):
+   115	    """Body of a 200 ``GET /health`` response (contract ``Health``)."""
+   116	
+   117	    status: Literal["ok"]
+=== migrations/versions/0001_initial_schema.py
+     1	"""Initial schema: firms, idempotency keys, bulk payments, payments, append-only ledger, grants.
+     2	
+     3	Mirrors docs/architecture.md section 5 exactly. All money columns are BIGINT cents.
+     4	Bounds: a balance is 0..9_000_000_000_000_000_000 cents; one payment is 1..100_000_000_000 cents.
+     5	Roles ``app`` (service account) and ``autotest_reader`` are created outside the migrations
+     6	(scripts/db-init/01-roles.sh); this migration only grants them privileges. ``app`` owns no table:
+     7	``SELECT, UPDATE`` on firms, ``SELECT, INSERT, UPDATE`` on idempotency_keys and ``SELECT, INSERT``
+     8	only on bulk_payments, payments and ledger_entries. ``autotest_reader`` gets ``SELECT`` only.
+     9	Ledger rows are append-only: a trigger rejects UPDATE and DELETE for every role.
+    10	
+    11	Revision ID: 0001
+    12	Revises:
+    13	Create Date: 2026-12-04
+    14	"""
+    15	
+    16	from collections.abc import Sequence
+    17	
+    18	from alembic import op
+    19	
+    20	revision: str = "0001"
+    21	down_revision: str | None = None
+    22	branch_labels: str | Sequence[str] | None = None
+    23	depends_on: str | Sequence[str] | None = None
+    24	
+    25	
+    26	UPGRADE_SQL = """
+    27	CREATE TABLE firms (
+    28	    id                     BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    29	    name                   TEXT   NOT NULL,
+    30	    balance_cents          BIGINT NOT NULL
+    31	        CHECK (balance_cents BETWEEN 0 AND 9000000000000000000),
+    32	    uuid                   UUID   NOT NULL UNIQUE,
+    33	    opening_balance_cents  BIGINT NOT NULL
+    34	        CHECK (opening_balance_cents BETWEEN 0 AND 9000000000000000000)
+    35	);
+    36	
+    37	CREATE TABLE idempotency_keys (
+    38	    key           TEXT        PRIMARY KEY CHECK (key ~ '^[A-Za-z0-9_-]{1,64}$'),
+    39	    request_hash  TEXT        NOT NULL,
+    40	    outcome       JSONB,
+    41	    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+    42	);
+    43	
+    44	CREATE TABLE bulk_payments (
+    45	    id               BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    46	    uuid             UUID        NOT NULL UNIQUE,
+    47	    payer_firm_id    BIGINT      NOT NULL REFERENCES firms(id),
+    48	    total_cents      BIGINT      NOT NULL CHECK (total_cents > 0),
+    49	    idempotency_key  TEXT        NOT NULL UNIQUE REFERENCES idempotency_keys(key),
+    50	    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+    51	);
+    52	
+    53	CREATE TABLE payments (
+    54	    id               BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    55	    payer_firm_id    BIGINT      NOT NULL REFERENCES firms(id),
+    56	    payee_firm_id    BIGINT      NOT NULL REFERENCES firms(id),
+    57	    amount_cents     BIGINT      NOT NULL CHECK (amount_cents BETWEEN 1 AND 100000000000),
+    58	    description      TEXT        NOT NULL CHECK (char_length(description) BETWEEN 1 AND 500),
+    59	    bulk_payment_id  BIGINT      NOT NULL REFERENCES bulk_payments(id),
+    60	    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    61	    CHECK (payer_firm_id <> payee_firm_id)
+    62	);
+    63	
+    64	CREATE TABLE ledger_entries (
+    65	    id               BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    66	    bulk_payment_id  BIGINT      NOT NULL REFERENCES bulk_payments(id),
+    67	    firm_id          BIGINT      NOT NULL REFERENCES firms(id),
+    68	    payment_id       BIGINT      REFERENCES payments(id),
+    69	    amount_cents     BIGINT      NOT NULL CHECK (amount_cents <> 0),
+    70	    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+    71	);
+    72	
+    73	CREATE INDEX payments_bulk_payment_id_idx ON payments (bulk_payment_id);
+    74	CREATE INDEX ledger_entries_bulk_payment_id_idx ON ledger_entries (bulk_payment_id);
+    75	CREATE INDEX ledger_entries_firm_id_idx ON ledger_entries (firm_id);
+    76	
+    77	CREATE FUNCTION ledger_entries_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
+    78	BEGIN
+    79	    RAISE EXCEPTION 'ledger_entries is append-only';
+    80	END
+    81	$$;
+    82	
+    83	CREATE TRIGGER ledger_entries_no_update_delete
+    84	    BEFORE UPDATE OR DELETE ON ledger_entries
+    85	    FOR EACH ROW EXECUTE FUNCTION ledger_entries_append_only();
+    86	
+    87	GRANT SELECT, UPDATE ON firms TO app;
+    88	GRANT SELECT, INSERT, UPDATE ON idempotency_keys TO app;
+    89	GRANT SELECT, INSERT ON bulk_payments, payments, ledger_entries TO app;
+    90	
+    91	GRANT SELECT ON firms, idempotency_keys, bulk_payments, payments, ledger_entries
+    92	    TO autotest_reader;
+    93	"""
+    94	
+    95	DOWNGRADE_SQL = """
+    96	DROP TABLE ledger_entries;
+    97	DROP FUNCTION ledger_entries_append_only();
+    98	DROP TABLE payments;
+    99	DROP TABLE bulk_payments;
+   100	DROP TABLE idempotency_keys;
+   101	DROP TABLE firms;
+   102	"""
+   103	
+   104	
+   105	def upgrade() -> None:
+   106	    """Create the tables, constraints, indexes, the append-only trigger and the grants."""
+   107	    op.execute(UPGRADE_SQL)
+   108	
+   109	
+   110	def downgrade() -> None:
+   111	    """Drop everything created by ``upgrade`` (destroys all data)."""
+   112	    op.execute(DOWNGRADE_SQL)
+=== migrations/env.py
+     1	"""Alembic environment: runs migrations online as the database owner.
+     2	
+     3	The connection URL is read from ``MIGRATIONS_DATABASE_URL`` with no fallback; a missing value
+     4	stops the run with a message naming the variable. The service account (``DATABASE_URL``) is
+     5	never used for migrations: it owns no tables and has only the grants given in ``0001``.
+     6	Migrations are plain SQL through ``op.execute``; there is no autogenerate target metadata.
+     7	"""
+     8	
+     9	import os
+    10	
+    11	from alembic import context
+    12	from sqlalchemy import create_engine, pool
+    13	
+    14	URL_VARIABLE = "MIGRATIONS_DATABASE_URL"
+    15	
+    16	
+    17	def database_url() -> str:
+    18	    """Return the owner connection URL or stop with a clear message when it is missing."""
+    19	    url = os.environ.get(URL_VARIABLE, "").strip()
+    20	    if not url:
+    21	        raise SystemExit(f"{URL_VARIABLE} is not set; migrations need the database owner URL.")
+    22	    return url
+    23	
+    24	
+    25	def run_migrations_online() -> None:
+    26	    """Apply migrations in one transaction per run on a dedicated, unpooled connection."""
+    27	    engine = create_engine(database_url(), poolclass=pool.NullPool)
+    28	    with engine.connect() as connection:
+    29	        context.configure(connection=connection, transaction_per_migration=False)
+    30	        with context.begin_transaction():
+    31	            context.run_migrations()
+    32	    engine.dispose()
+    33	
+    34	
+    35	if context.is_offline_mode():
+    36	    raise SystemExit("Offline (--sql) migrations are not supported; run against a database.")
+    37	run_migrations_online()

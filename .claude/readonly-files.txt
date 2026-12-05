@@ -1,0 +1,3 @@
+# Files no tool may edit (e.g. the task statement). One glob per line.
+# REQ.MD
+docs/REQ.md

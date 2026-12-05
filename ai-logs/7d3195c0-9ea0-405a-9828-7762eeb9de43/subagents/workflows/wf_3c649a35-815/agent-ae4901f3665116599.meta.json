@@ -1,0 +1,1 @@
+{"agentType":"workflow-subagent","isBuiltIn":true,"description":"sweep:default-credentials","workflowPhase":"Discover","spawnDepth":1,"requestShape":"foreground","requestNonInteractive":false,"model":"sonnet","pickedEffortModel":"claude-opus-5-5","inWorkflowRun":true}

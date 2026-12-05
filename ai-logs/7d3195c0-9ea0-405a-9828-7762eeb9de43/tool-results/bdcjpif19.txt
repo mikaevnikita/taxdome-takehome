@@ -1,0 +1,537 @@
+# fp-check — false-positive verification of B-1 … B-6
+
+Project: `<repo>` at HEAD `57c9e8b` (read-only; nothing in the repository was changed).
+Method: Trail of Bits `fp-check` skill (`vendor/trailofbits/plugins/fp-check/skills/fp-check/SKILL.md`) and all six references.
+Date: 2026-12-04.
+
+## Method notes
+
+- **Routing.** Step 0 was run for all six bugs first (batch triage). The caller explicitly asked for full verification, which is a deep-route trigger in SKILL.md ("User explicitly requests full verification"). So every bug follows the **deep** phase structure: 1.1–1.4, 2.1–2.4, 3.1–3.2, 4.1–4.5, the 13 devil's-advocate questions, and the 6 gates. B-1, B-2, B-4 and B-5 also meet deep triggers on their own (cross-component path, async/concurrency in the trigger, ambiguous claim).
+- **Deviation, stated openly.** deep-verification.md suggests delegating Phases 1, 2 and 4 to the plugin agents (`data-flow-analyzer`, `exploitability-verifier`, `poc-builder`). I ran these phases myself in one context so that the PoCs and the code reading share the same evidence. The phase content and gates are unchanged.
+- **PoCs.** Executable PoCs ran in the project's `dev` image (Python 3.13, same locked dependencies as runtime: uvicorn 0.55.0 with h11 because httptools is not installed, starlette 1.10.0, SQLAlchemy 2.0.58, psycopg 3.3.9, pydantic 2.14.4). They used `--no-deps`, so no database was started. They used the real `build_http_app`, `log_request`, `configure_logging`, `parse_command`, `check_database` and `create_db_engine`, with stub ports. Scripts are in `<scratchpad>/security-iteration-1/fp-poc/`:
+  - `probe_parse.py`: B-5 and B-1 reachability (parsing).
+  - `stub_app.py` + `poc_server.py`: a real Uvicorn process. `b1` covers the log content of a DBAPIError, `b2` the memory taken by the request body, `b6` log forging.
+  - `poc_b4_b1engine.py`: B-4 (exhausted pool → `/health`) and the engine flag for B-1.
+- **Threat model used for all bugs** (from the brief, `docs/PRD.md` A-1, `docs/security-model.md` §2 and §5):
+  - There is no authentication.
+  - In production the service sits behind an authenticated gateway (`nginx` with `client_max_body_size 2m` in both repository topologies).
+  - Locally, `docker-compose.yml` publishes `db` on 5432, `app` on 8000 and `nginx` on 8080, all on `0.0.0.0`.
+  - The load topology publishes only `nginx` on `127.0.0.1:8090`.
+  - Log policy: NFR-8 says to log each request's outcome without logging full request bodies. The module docstring of `routes.py` says the log line has "never the body", and the `log_request` docstring says "untrusted text never reaches the log".
+- **Assets** (security-model §1): balances and history, the ledger as the audit trail, and **availability of the payment endpoint**. The availability asset is why the Real-Impact gate accepts a remote, unauthenticated DoS of the service. It does not accept robustness or contract deviations without a security consequence.
+
+---
+
+## Step 0 for all bugs (batch triage)
+
+| Bug | Restated claim | Bug class | Initial route |
+|---|---|---|---|
+| B-1 | An uncaught SQLAlchemy `DBAPIError` is logged with `logger.exception`. Because the engine does not set `hide_parameters=True`, the logged text contains `[parameters: …]` (and, for PostgreSQL, the `DETAIL:` line), so request data reaches ERROR logs, against NFR-8 | Information disclosure (sensitive data in logs, CWE-532) | deep (DB → SQLAlchemy → middleware → logging) |
+| B-2 | `await request.body()` buffers the whole body before `MAX_BODY_BYTES` is checked. Uvicorn has no body limit and port 8000 bypasses nginx. An unauthenticated client can exhaust an instance's memory | DoS (resource exhaustion, CWE-400/770) | deep (async server + framework + app) |
+| B-3 | PostgreSQL 5432 is published on all host interfaces, and the superuser password is committed. The superuser is reachable from the LAN | Insecure default configuration / exposed credentials (CWE-798, CWE-668) | standard → done to deep depth |
+| B-4 | `check_database` catches only `OperationalError`. A pool `TimeoutError` escapes, so `/health` answers 500, which is not in the contract (200/503) | Error handling / contract deviation, availability-adjacent | deep (trigger is concurrency: pool exhaustion) |
+| B-5 | Duplicate JSON keys are silently resolved last-wins. A duplicate may smuggle a value past a check, for example making the idempotency hash see different values than the use case | Parser differential / logic bug | deep (ambiguous claim) |
+| B-6 | The plain-text request log line contains the URL-decoded path. Spaces and `key=value` text in the path can forge fields of that line | Log injection (CWE-117) | standard → done to deep depth |
+
+No claim collapsed at Step 0. All six restate coherently.
+
+---
+
+## B-1 — Request data in ERROR logs through `DBAPIError` text (no `hide_parameters`)
+
+### Step 0
+- **Claim:** `log_request` (`src/firm_payments/interface/routes.py:219-223`) calls `logger.exception("Unhandled exception …")` for any exception that escapes `call_next`. When that exception is a SQLAlchemy `DBAPIError`, its `str()` includes `[SQL: …]` and `[parameters: …]`, because `create_db_engine` (`src/firm_payments/infrastructure/db.py:29-36`) does not pass `hide_parameters=True`. For PostgreSQL errors the psycopg message can also carry `DETAIL: Failing row contains (…)`.
+- **Root cause:** the engine default `hide_parameters=False`, together with a catch-all traceback log.
+- **Trigger:** a request whose processing raises a `DBAPIError` that `service_busy_on_database_contention` (`repositories.py:46-65`) does not translate into `ServiceBusy`.
+- **Claimed impact:** payment descriptions, uuids and keys in ERROR logs, breaking NFR-8 and the routes.py docstring promise.
+- **Threat model:** remote unauthenticated client (A-1). Logs are written to the instance's stderr (`main.py:39-50`) and read by operators.
+- **Execution context:** only the exception path of `POST /v1/bulk-payments` (and `/health`).
+- **Callers:** `post_bulk_payment` → `run_in_threadpool(MakeBulkPayment.execute)` → `SqlUnitOfWork` → repositories.
+- **Architecture:** input validation in `parse_command` and Pydantic strict models comes first. Then come DB constraints. The `service_busy_on_database_contention` translator covers pool timeout, `OperationalError` without SQLSTATE, and `55P03`, `57014`, `40P01`.
+- **History:** FIX-1 (`9d5e159`) touched error bodies, not logging. AC-15 / INV-12 test that responses carry no driver text. Nothing tests the log content of the 500 path.
+
+### Phase 1 — Data flow
+**1.1 Trust boundaries and data flow.**
+```
+Source: HTTP body (untrusted) ─▶ parse_command [routes.py:76-134]
+   ├─ Idempotency-Key regex ^[A-Za-z0-9_-]{1,64}$ (= DB CHECK, migration 0001 line 38)
+   ├─ Pydantic strict, extra=forbid; UUID pattern; description 1..500 code points (= DB CHECK char_length 1..500, line 58)
+   ├─ parse_amount: 1 ≤ cents ≤ 1e11 (= DB CHECK amount_cents BETWEEN 1 AND 1e11, line 57)
+   ├─ description: not only whitespace; no NUL (PostgreSQL text/JSONB cannot hold NUL)
+   └─ JSON parser rejects invalid UTF-8 and lone surrogates (PoC: both → 400 "must be valid JSON")
+ ─▶ MakeBulkPayment.execute ─▶ repositories (bound parameters) ─▶ PostgreSQL
+ ─▶ on DBAPIError: service_busy_on_database_contention [repositories.py:57-65]
+        PoolTimeoutError → ServiceBusy (503, nothing logged)
+        OperationalError with sqlstate None or in {55P03,57014,40P01} → ServiceBusy
+        anything else → re-raised unchanged
+ ─▶ log_request [routes.py:219-223] logger.exception → stderr handler (main.py:46-50), format "%(asctime)s %(levelname)s %(name)s %(message)s" + traceback
+```
+Domain rules: under the row lock, `plan_transfer` checks unknown firm, self-payment, funds and the balance ceiling. These match the DB CHECKs `payer<>payee`, `balance_cents BETWEEN 0 AND 9e18`, and `total_cents>0`. Every DB constraint that request data can hit has an equal or stricter check before the database.
+
+**1.2 API contracts.**
+- `sqlalchemy.create_engine(hide_parameters=False)` is the default. PoC output: `real engine: hide_parameters = False`.
+- `DBAPIError.__str__` renders `[SQL: …]` and `[parameters: …]`. Proven in the PoC log, which contains `[parameters: ('SECRET-PAYROLL-JOHN-DOE-SSN-123', '22222222-…')]`.
+- psycopg class hierarchy (verified in the image): `AdminShutdown 57P01`, `DiskFull 53100`, `OutOfMemory 53200` and `TooManyConnections 53300` are `OperationalError` but have a SQLSTATE outside `BUSY_SQLSTATES`, so they are **re-raised**. `IdleInTransactionSessionTimeout 25P03`, `CheckViolation 23514` and `InsufficientPrivilege 42501` are not `OperationalError`, so they are re-raised.
+- Not verified executably: whether psycopg's `str()` includes the `DETAIL:` line. That line only appears for constraint violations, which Phase 2 shows are not reachable from input.
+
+**1.3 Environment protections.** None in the path. The log handler has no filtering or redaction, and there is no `hide_parameters`. Responses are protected (fixed 500 body, AC-15), but responses are not the claim.
+
+**1.4 Cross-references.**
+- `log_request` deliberately filters the idempotency key with a regex so that "untrusted text never reaches the log". The same care is missing on the exception path.
+- The architecture document §7 says "never the body".
+- `IdempotencyRepository` and the outcome line log the key and `bulk_payment_id` by design, so keys in logs are **not** a leak. NFR-8 lists them.
+- No test asserts the content of ERROR logs.
+
+### Phase 2 — Exploitability
+**2.1 Attacker control (template).**
+```
+Input Vector: HTTP body fields (description, uuids, amounts) → statement parameters
+Control Level: full over the values; none over whether an untranslated DBAPIError happens
+Constraints: every DB constraint reachable by request data is pre-checked (1.1); lone surrogates and invalid UTF-8 rejected by the parser
+Reachability: the leak needs an untranslated DBAPIError. Only these remain:
+  57P01 admin_shutdown / 57P02 crash (DB restart or failover during a request),
+  25P03 idle_in_transaction timeout (needs a 10 s stall inside the app's own transaction),
+  53100 disk_full / 53200 out_of_memory (server resource exhaustion),
+  42501 insufficient_privilege (misconfigured grants).
+  All are operator- or infrastructure-caused. None is chosen by the request.
+```
+An attacker can at most *hope* that a DB restart coincides with their request. Even then, the parameters logged are the *attacker's own* request data, or those of other in-flight requests in the same failing statement, which is only ever one request per statement.
+
+**2.2 Math bounds.**
+```
+Claim: request data can violate a DB constraint and so raise an untranslated IntegrityError/DataError.
+Given: key ∈ ^[A-Za-z0-9_-]{1,64}$ (app) and the same DB CHECK; 1 ≤ char_length(description) ≤ 500 (app, code points) and DB CHECK char_length 1..500 (code points);
+       1 ≤ amount ≤ 1e11 (app) and DB CHECK equal; payer ∉ payees (domain) and DB CHECK payer<>payee;
+       0 ≤ new balance ≤ 9e18 (domain, under lock) and DB CHECK equal; total ≥ 1 because ≥1 payment of ≥1 cent; no NUL; valid UTF-8 only.
+1. Each DB CHECK predicate P_db has an app predicate P_app with P_app ⇒ P_db.
+2. A row is written only if P_app holds for all its values (parse_command / plan_transfer).
+3. ⇒ no CHECK/NOT NULL/encoding violation is reachable from input. Q.E.D.
+Conclusion: the classic "DETAIL: Failing row contains (…)" leak is mathematically unreachable from requests.
+```
+
+**2.3 Race conditions.**
+- Same-key concurrency: `INSERT … ON CONFLICT DO NOTHING` waits for the other transaction, so the `UNIQUE(bulk_payments.idempotency_key)` violation is not reachable.
+- Lock waits and deadlocks: `55P03`/`40P01` are translated.
+- No race yields an untranslated `DBAPIError`.
+
+**2.4 Adversarial analysis.**
+- The attacker can make the database busy (no rate limiting, accepted). The resulting errors (pool timeout, lock or statement timeout) are all translated to 503 and **not** logged with a traceback.
+- Forcing `53200`/`53100` would need exhausting the DB server's memory or disk. With 1 MiB bodies and idempotency rows kept indefinitely (accepted Low risk), disk exhaustion is a long-horizon operational issue, not a targeted trigger.
+- No bypass path was found.
+
+### Phase 3 — Impact
+- **3.1** Data reaching the log: descriptions (free text, possibly personal data), payee/payer uuids, amounts and the key, from the statement that failed. The reader of the log is the operator, who can already read the same rows in the database (security-model §2: operator is trusted). No data crosses to the attacker. The result is a **log-hygiene / policy deviation** (the docstring says "never the body"; NFR-8 says "not full bodies", and a parameter dump of one statement is not the full body). It is not an exploitable disclosure.
+- **3.2** The primary control for confidentiality is that nothing reaches the client (INV-12, AC-15), and that is intact. Redacting parameters from server logs is defence in depth (least data in logs).
+
+### Phase 4 — PoC
+**4.1 Pseudocode.**
+```
+[DB restart while request R runs] → INSERT payments(… description=R.d …) raises AdminShutdown(57P01)
+  → service_busy_on_database_contention: sqlstate '57P01' ∉ BUSY_SQLSTATES → re-raise
+  → MakeBulkPayment → route → log_request: logger.exception(...)
+  → stderr: "...OperationalError ... [SQL: INSERT INTO payments ...] [parameters: ({'description': R.d, ...})]"
+Attacker controls: R.d. Attacker does NOT control: the DB restart.
+```
+**4.2 Executable PoC** (`poc_server.py b1` with `stub_app.py`): real Uvicorn plus the real middleware. The stub use case executes a failing statement on an engine with the same `create_engine` defaults. Output:
+```
+HTTP response: HTTP/1.1 500 … {"error":{"code":"internal_error","message":"Internal server error."}}
+ERROR firm_payments.interface.routes Unhandled exception while handling a request
+…
+sqlalchemy.exc.OperationalError: (sqlite3.OperationalError) no such table: payments
+[SQL: INSERT INTO payments (description, payee) VALUES (?, ?)]
+[parameters: ('SECRET-PAYROLL-JOHN-DOE-SSN-123', '22222222-2222-2222-2222-222222222222')]
+INFO firm_payments.requests POST /v1/bulk-payments 500 6.6ms idempotency_key=key-PRIVATE-42 bulk_payment_id=None
+```
+SQLite stands in for "any untranslated DBAPIError". The rendering of `[parameters: …]` is SQLAlchemy's and does not depend on the dialect.
+
+**4.3 Unit-test PoC:** `poc_b4_b1engine.py` asserts that the real engine flag is `hide_parameters = False`.
+
+**4.4 Negative PoC:** `probe_parse.py`. Request-side triggers fail:
+- a lone surrogate `\ud800` → 400 `body: must be valid JSON`;
+- a raw `0xFF` byte → 400 `must be valid JSON`;
+- over-long description, bad amount, bad key or NUL → 400 before the database is touched (existing parse rules, see 2.2).
+
+Preconditions for the leak: an operator or infrastructure event, or misconfiguration, that produces a non-busy `DBAPIError` during a request.
+
+**4.5 PoC verification:** the PoC proves the *mechanism* (parameters end up in ERROR logs if an untranslated DBAPIError happens). Together with 4.4, it shows that the *trigger* is not attacker-controlled. The PoC does not show an attacker gaining data.
+
+## B-2 — Unbounded request body buffered before the 1 MiB check (memory DoS)
+
+### Step 0
+- **Claim:** `post_bulk_payment` (`routes.py:180-184`) evaluates `await request.body()` as an *argument* to `parse_command`, so the whole body is buffered before any check runs. The checks are the key at :94, the content type at :98 and `len(body) > MAX_BODY_BYTES` at :100. Uvicorn sets no body limit, and `app` is published on `0.0.0.0:8000`, which bypasses nginx `client_max_body_size 2m`.
+- **Root cause:** the size check runs after full buffering. There is no streaming limit, no `Content-Length` pre-check, and no server-level limit.
+- **Trigger:** `POST /v1/bulk-payments` with a very large body (Content-Length or chunked). No valid key or content type is needed.
+- **Claimed impact:** memory exhaustion of an instance, leading to an OOM kill and unavailability.
+- **Threat model:** unauthenticated network client that can reach port 8000 (LAN in local dev; `make up` starts **only db + app on :8000, no nginx**). In production, the client is behind the gateway.
+- **Callers:** Starlette `Request.body()` → `stream()` → ASGI `receive` from uvicorn/h11.
+- **Architecture:** security-model §3 "Body size ≤ 1 MiB before parsing (interface)"; INV-15 "No request can hold resources indefinitely: Body size limit; pool timeout".
+- **History:** the arch document §7 chose "read raw `await request.body()`, size-checked" (the design accepted reading first).
+
+### Phase 1 — Data flow
+**1.1**
+```
+Attacker socket ─▶ uvicorn (h11 protocol; no httptools in image) ─▶ ASGI receive()
+  ─▶ log_request middleware (BaseHTTPMiddleware: passes the stream through)
+  ─▶ post_bulk_payment: await request.body()   ← Starlette: chunks appended to a list, then b"".join (≈2× peak)
+  ─▶ parse_command(...): key check → 400 (only now; body already in memory)
+```
+Trust boundary: client → app is untrusted (security-model §2). There is no validation before buffering.
+
+**1.2 API contracts.** Starlette `Request.body()` reads the whole stream with no limit. Uvicorn has no body-size option (only `--limit-concurrency`, which the Dockerfile does not set, and `h11_max_incomplete_event_size`, which applies to headers only). h11 flow control pauses reading only while the app is not consuming, and `body()` consumes eagerly.
+
+**1.3 Environment protections.**
+- nginx `client_max_body_size 2m` (`scripts/nginx.conf:24`, `loadtests/nginx.conf:29`). Effective **only** for traffic through nginx.
+- Local compose publishes `app` directly: `"8000:8000"` binds to `0.0.0.0`, which the live `docker ps` output confirms for this project's other services. macOS firewall: `Firewall is disabled. (State = 0)`.
+- `app` has **no `mem_limit`** in `docker-compose.yml`, so it is bounded only by the Docker VM. Load topology instances have `mem_limit: 512m` but are not published (only nginx on `127.0.0.1:8090`).
+- `restart: unless-stopped` restarts after an OOM kill, so the outage is recoverable but repeatable.
+
+**1.4 Cross-references.** The same project caps bodies at the proxy and documents the service limit as its own control (security-model §3, INV-15). No test sends a body > 2 MiB directly to an instance. The autotests go through nginx, where nginx answers.
+
+### Phase 2 — Exploitability
+**2.1**
+```
+Input Vector: TCP to :8000 (local/LAN) — or any deployment where an instance is reachable without a body-limiting proxy
+Control Level: full (size, rate, number of concurrent uploads)
+Constraints: none before buffering (no key, content type or auth needed — PoC sends no key and text/plain)
+Reachability: confirmed by PoC 4.2
+```
+**2.2 Math bounds.**
+```
+Let B = body bytes, k = concurrent requests on one instance (Uvicorn 1 worker, async: no limit on concurrent body reads).
+Measured: peak RSS ≈ baseline + 2.0·B (B = 256 MiB → 75 MiB → 588 MiB peak, ΔRSS = 513 MiB ≈ 2.0·B).
+Memory needed ≈ 75 MiB + 2·k·B. With mem_limit M, OOM when 2·k·B > M − 75 MiB.
+ e.g. M = 512 MiB (load topology value): k=1, B ≥ 219 MiB suffices.
+ Local app (no mem_limit; Docker Desktop VM of a few GiB): k=4, B=1 GiB ⇒ ≈ 8 GiB > VM memory.
+The only check (len(body) > 1 MiB) runs after this allocation. So the condition is possible. Q.E.D.
+```
+**2.3 Race conditions.** Not a race. Concurrency only multiplies the effect: uploads are read concurrently on the event loop, and there is no `--limit-concurrency`.
+
+**2.4 Adversarial analysis.** Chunked encoding avoids any future Content-Length check, so a fix must limit during streaming. Slow uploads also hold memory for longer. The amplification ratio is about 2× (bytes sent → bytes held), not large. On a LAN at 1 Gbit/s, 1 GiB takes about 8 s, so the attack is cheap.
+
+### Phase 3 — Impact
+- **3.1** An unauthenticated remote client can take down an instance (OOM kill), and through it the payment endpoint. Availability of the payment endpoint is a declared asset (security-model §1). This is a real availability impact on the service's own declared asset, not an internal robustness nit. Confidentiality and integrity are not affected: a killed instance rolls back in-flight transactions (INV-3), and the ledger stays consistent.
+- **3.2** In the documented deployments the **primary** control is the proxy's 2 MiB cap, with the service's 1 MiB check as defence in depth. But the default local run (`make up`) has no proxy and publishes the instance on all interfaces. In that topology the service's own check is the only control, and it does not prevent buffering. The project explicitly claims the service enforces the limit (security-model §3, INV-15), and that claim is false.
+
+### Phase 4 — PoC
+**4.1**
+```
+[Attacker] --POST /v1/bulk-payments, Content-Length: 256 MiB, no key-->[uvicorn :8000]
+   └─ log_request → post_bulk_payment → await request.body()   (buffers all 256 MiB, join → ~2×)
+        └─ parse_command → key missing → 400   (after the allocation)
+Repeat k times concurrently → 2·k·B > available memory → OOM kill → 5xx / connection resets for all clients
+```
+**4.2 Executable PoC** (`poc_server.py b2 256`, real Uvicorn and the real app):
+```
+baseline MiB {'VmHWM': 75, 'VmRSS': 75}
+response: HTTP/1.1 400 Bad Request {"error":{"code":"invalid_request",...,"field":"Idempotency-Key",...}}
+during upload (last sample) MiB {'VmHWM': 324, 'VmRSS': 324}  after response MiB {'VmHWM': 588, 'VmRSS': 76}
+INFO firm_payments.requests POST /v1/bulk-payments 400 368.7ms idempotency_key=None bulk_payment_id=None
+```
+The request was *rejected for a missing key*, yet the instance first grew to 588 MiB, above the 512 MiB `mem_limit` used for instances in the load topology. I did not run an OOM kill against live containers: no compose service was touched, and the load project was left alone.
+
+**4.3 Unit-test PoC:** skipped, with justification. Memory high-water is a process-level property. The executable PoC already measures it on the real server, and a unit test via `TestClient` would buffer in the test client too and blur the measurement.
+
+**4.4 Negative PoC:** through nginx (`:8080` locally, `:8090` in load) a body over 2 MiB is answered 413 by nginx before it reaches the instance (`client_max_body_size 2m`). The vulnerability needs direct reachability of an instance port. In production that is not given if the gateway caps body size.
+
+**4.5 Verification:** the PoC shows attacker control (an arbitrary body, no credentials), the trigger (buffering before the check) and the impact (588 MiB peak from one request, scaling linearly). It demonstrates the claim.
+
+## B-3 — PostgreSQL superuser reachable from the LAN with a committed password
+
+### Step 0
+- **Claim:** `docker-compose.yml:40-41` publishes `"5432:5432"` with no host IP, so on all host interfaces. `scripts/local-dev.env` (tracked in git) holds `POSTGRES_USER=postgres` / `POSTGRES_PASSWORD=local-dev-owner-password`. Anyone on the LAN can log in as the PostgreSQL superuser.
+- **Root cause:** a port publish without a `127.0.0.1:` prefix, plus a static, public credential.
+- **Trigger:** TCP connection from another host to `<dev-host-ip>:5432` with the committed password.
+- **Claimed impact:** full control of the database server (all data, ledger, roles). As superuser, also `COPY … FROM PROGRAM`, which is OS command execution as `postgres` inside the db container.
+- **Threat model:** attacker on the same network as a developer or reviewer machine running `make up` / `make autotest-up` (office or café Wi-Fi). No prior access. The repository is a deliverable that will be shared, so the password is public.
+- **Context:** local development and autotest only. Production injects secrets (security-model §5).
+- **Architecture/history:** the accepted risk says "Local-dev credentials in `scripts/local-dev.env` — Low: only for local Docker". The load compose binds its only published port to `127.0.0.1` (`loadtests/docker-compose.load.yml:84-85`), and its db is not published at all.
+
+### Phase 1 — Data flow
+**1.1** `LAN attacker → host:5432 (Docker Desktop backend listening *:5432) → container postgres:17 → pg_hba "host all all all scram-sha-256" → role postgres (superuser)`. Trust boundary crossed: network → database owner. Security-model §2 lists "Operator → database: trusted", but here the network is not the operator.
+
+**1.2 API contracts.**
+- Compose `ports: "5432:5432"` with no IP means `0.0.0.0` and `[::]`. Live `docker ps`: `firm_payments-db-1  0.0.0.0:5432->5432/tcp, [::]:5432->5432/tcp`. `lsof`: `com.docker … TCP *:5432 (LISTEN)`.
+- The `postgres:17` entrypoint (read from the image) appends `host all all all $POSTGRES_HOST_AUTH_METHOD` (`docker-entrypoint.sh:266-285`), which defaults to scram-sha-256 when a password is set. So any source address may authenticate with the password.
+- `POSTGRES_USER` is created as superuser by the image.
+
+**1.3 Environment protections.** macOS application firewall: `Firewall is disabled. (State = 0)`, block-all disabled. SCRAM protects only against unknown passwords, and this one is committed. No network policy.
+
+**1.4 Cross-references.** The load compose does it right (`127.0.0.1:8090:8080`, db unpublished). `app` 8000 and `nginx` 8080 in the local compose are also on `0.0.0.0` (relevant to B-2 and to A-1 locally). The accepted-risk rationale "only for local Docker" assumes local-only reachability, which the publish contradicts.
+
+### Phase 2 — Exploitability
+**2.1**
+```
+Input Vector: TCP from any LAN host to <dev-host-LAN-IP>:5432 (this machine's en0 address at test time)
+Control Level: full (attacker chooses user/password/SQL)
+Constraints: needs network adjacency and the stack running; password is public (git-tracked file)
+Reachability: proven up to the authentication prompt (see 4.2); login itself deliberately not performed
+```
+**2.2 Math bounds:** N/A. No arithmetic or bounds are involved.
+
+**2.3 Race conditions:** N/A. The exposure lasts as long as the db container runs.
+
+**2.4 Adversarial analysis.**
+- With superuser, the attacker can:
+  - read and alter all firms, payments and ledger rows;
+  - `ALTER TABLE … DISABLE TRIGGER` to bypass the append-only ledger;
+  - create roles;
+  - run `COPY … FROM PROGRAM` for command execution in the container.
+- A container escape is not implied: Docker Desktop VM, unprivileged container.
+- The data is local test data, which bounds the data impact. The code-execution foothold on the developer's Docker VM is the real impact.
+
+### Phase 3 — Impact
+- **3.1** Real: superuser authentication, then arbitrary SQL and OS command execution as `postgres` in the db container (an RCE-class primitive), for a network-adjacent, unauthenticated attacker.
+- Scope: developer and reviewer machines while the stack runs. It does not reach production (no compose there; secrets injected).
+- **3.2** This is a primary control failure. The only barrier is the password, and it is public. It is not a defence-in-depth gap.
+
+### Phase 4 — PoC
+**4.1**
+```
+attacker$ psql "host=<dev-ip> port=5432 user=postgres password=local-dev-owner-password dbname=firm_payments"
+postgres=# SELECT rolsuper FROM pg_roles WHERE rolname = current_user;   -- t
+postgres=# COPY (SELECT 1) TO PROGRAM 'id > /tmp/pwned';                 -- command execution in db container
+```
+**4.2 Executable PoC** (harmless half): a raw PostgreSQL StartupMessage sent from this host to its **LAN address** (not loopback), with no password sent:
+```
+peer <dev-host-LAN-IP> reply type R auth code 10 … b'SCRAM-SHA-256\x00\x00'
+```
+The server accepts the connection on the LAN interface and asks for the SCRAM password for user `postgres`. pg_hba admits that source. The remaining step is supplying the committed password. I deliberately **did not** log in as superuser on the owner's live database.
+
+**4.3 Unit-test PoC:** skipped, with justification. This is a configuration issue, and the evidence is the published port, the pg_hba line and the live listener.
+
+**4.4 Negative PoC:**
+- With `"127.0.0.1:5432:5432"` (the pattern the load compose already uses), the LAN handshake would get a TCP refusal.
+- With the stack stopped, there is no exposure.
+- With the macOS firewall on in "block all incoming" mode, Docker Desktop's listener would be blocked. It is currently off.
+
+**4.5 Verification:** reachability from the LAN interface and the password-auth path are demonstrated. The superuser privilege of `POSTGRES_USER` and `COPY … PROGRAM` are documented PostgreSQL and image behaviour. The PoC demonstrates the claim up to, but deliberately not including, authentication.
+
+## B-4 — `/health` answers 500 on pool exhaustion (contract says 200/503)
+
+### Step 0
+- **Claim:** `check_database` (`db.py:39-49`) catches only `sqlalchemy.exc.OperationalError`. When every pooled connection is busy, `engine.connect()` raises `sqlalchemy.exc.TimeoutError` after 2 s. That error escapes to `log_request`, which answers 500 `internal_error` and logs a traceback. `api/openapi.yaml` lists only 200 and 503 for `/health`.
+- **Root cause:** an incomplete exception set. `TimeoutError` is not a subclass of `OperationalError`.
+- **Trigger:** more than 10 concurrent DB-holding requests on one instance (pool_size 10, max_overflow 0) for at least 2 s, then `GET /health`.
+- **Claimed impact:** a contract violation (500 instead of 503).
+- **Threat model:** unauthenticated client (A-1) able to saturate the pool, which the accepted "no rate limiting" risk allows. Health probes come from infrastructure.
+- **Callers:** `get_health` → `run_in_threadpool(check_database)`. Compose healthcheck: `urllib.request.urlopen('/health')`.
+
+### Phase 1 — Data flow
+**1.1** `client load → POST requests hold pooled connections (lock waits up to lock_timeout 2s, statements up to 5s) → GET /health → engine.connect() → QueuePool._do_get waits pool_timeout=2s → sqlalchemy.exc.TimeoutError → not caught (db.py:47) → log_request except → 500 + ERROR traceback`. There is no untrusted data in the sink, only a timing condition.
+
+**1.2 API contracts.**
+- SQLAlchemy: a `QueuePool` checkout timeout raises `sqlalchemy.exc.TimeoutError`. PoC: `is OperationalError subclass: False`.
+- `repositories.py:21,59` already handles exactly this class (`PoolTimeoutError → ServiceBusy`) for POST. The health path does not.
+
+**1.3 Environment protections.**
+- Compose healthcheck treats 500 and 503 alike (urlopen raises on both), so the container just becomes "unhealthy".
+- `restart: unless-stopped` does not act on unhealthy.
+- nginx does no active health checks.
+- Nothing in the repository restarts on unhealthy.
+
+**1.4 Cross-references.** The docstring of `check_database` says "other errors propagate", which is intentional for non-connectivity errors. The pool timeout was simply not considered. No test covers `/health` under pool exhaustion.
+
+### Phase 2 — Exploitability
+**2.1**
+```
+Input Vector: concurrent POSTs (unauthenticated) to saturate the pool, e.g. hot-spot payer so each waits on the row lock up to 2 s
+Control Level: full over load; none over the /health caller (infrastructure)
+Constraints: ≥ 10 in-flight DB-holding requests per instance; Starlette thread pool (40) is larger than the DB pool (10)
+Reachability: the 500 is reachable (PoC 4.2)
+```
+**2.2 Math bounds:** pool size 10, `max_overflow` 0, `pool_timeout` 2 s. `/health` fails when 10 connections are each held more than 2 s past its checkout start. Lock waits (≤ 2 s) and statement time (≤ 5 s) make this reachable under the hot-spot load. The condition is possible.
+
+**2.3 Race conditions:** concurrency is required and is proven possible. Uvicorn is async, the thread pool has 40 threads, and the DB pool has 10 connections.
+
+**2.4 Adversarial analysis:** the attacker gains a 500 instead of a 503 on an internal probe endpoint. The same load already makes POST answer 503 (`service_busy`), which is accepted (no rate limiting, bounded by timeouts). The status code of the health probe adds no new capability unless an orchestrator restarts on a failed liveness probe. It does that equally for 503, which is the *contracted* answer in the same situation.
+
+### Phase 3 — Impact
+- **3.1** No confidentiality or integrity effect. The response body is the fixed `internal_error` (no leak, AC-15 holds). The availability effect is identical to the contracted 503: both are "not healthy". Side effects: an ERROR traceback per probe under load (log noise), and a 5xx counted as a server error in metrics (NFR-6 counts 5xx; a probe is not part of the load scenario). This is a **contract / robustness defect**.
+- **3.2** No security control depends on the code distinguishing 500 from 503.
+
+### Phase 4 — PoC
+**4.1** `hold all pool connections → GET /health → engine.connect() waits 2 s → TimeoutError → 500 internal_error`.
+
+**4.2 Executable PoC** (`poc_b4_b1engine.py`: real `check_database` and the real app, on a QueuePool with pool_size 1, max_overflow 0, timeout 0.5 s, and its one connection held):
+```
+B-1 real engine: hide_parameters = False | pool QueuePool size 10 timeout 2
+B-4 check_database raised sqlalchemy.exc.TimeoutError | is OperationalError subclass: False
+B-4 GET /health -> 500 {"error":{"code":"internal_error","message":"Internal server error."}}
+```
+**4.3 Unit-test PoC:** the same script is in effect the unit test: `check_database(eng)` raises instead of returning `False`.
+
+**4.4 Negative PoC:** after releasing the held connection, `GET /health (pool free) -> 200 {"status":"ok"}`. With the database down, `OperationalError` → `False` → 503 (existing behaviour). The defect needs pool saturation.
+
+**4.5 Verification:** the PoC reproduces the claim exactly.
+
+## B-5 — Duplicate JSON keys: last wins, no policy
+
+### Step 0
+- **Claim:** the body is parsed by `BulkPaymentRequest.model_validate_json(body)` (`routes.py:103`; pydantic-core / jiter). Duplicate keys are accepted silently and the last one wins. A duplicate could carry a value past a check, for example if the idempotency hash sees different values than the use case.
+- **Root cause:** no duplicate-key policy (the contract and `extra="forbid"` do not cover duplicates).
+- **Trigger:** a body with repeated keys at any level.
+- **Claimed impact:** smuggling a value past validation or idempotency, for example paying a different amount or payer than "checked".
+- **Threat model:** unauthenticated client (A-1). In production, a gateway that will "bind payer to the caller's identity" (A-1 mitigation) and may parse the body itself.
+- **Bug class:** logic / parser differential.
+
+### Phase 1 — Data flow
+**1.1**
+```
+raw body ─▶ model_validate_json (single parse, last-wins) ─▶ BulkPaymentRequest (frozen)
+   ─▶ parse_command: parse_amount, description checks on request.payments[...] (the SAME object)
+   ─▶ MakeBulkPaymentCommand(payer_uuid=UUID(request.payer_firm_uuid), orders=… from the SAME object)
+   ─▶ request_hash(command)   [make_bulk_payment.py:39-58] — computed from the command
+   ─▶ uow.idempotency.claim(key, fingerprint) / plan_transfer(command…) / transfers.add(plan…)
+   ─▶ response built from the stored result (same values)
+```
+There is exactly **one** parse. Every consumer (validation, hash, decision, writes, response) reads the same immutable parsed object or values derived from it. Raw bytes are used only for the length check.
+
+**1.2 API contracts.**
+- pydantic-core JSON parsing with duplicate keys: the last occurrence wins, and earlier occurrences are **not validated at all**. Confirmed empirically:
+  - `{"amount":5,"amount":"1"}` is accepted (the strict-mode type error of the first value is never seen);
+  - `{"amount":"1","amount":5}` → 400.
+- Python's stdlib `json.loads` is also last-wins.
+- The OpenAPI contract and RFC 8259 do not define behaviour for duplicates ("names SHOULD be unique").
+
+**1.3 Environment protections.** nginx does not parse JSON, so there is no differential on the path in this repository. The production gateway is out of the repository.
+
+**1.4 Cross-references.** The architecture document makes no decision on duplicates. Tests cover unknown fields, `null` and types, but not duplicates.
+
+### Phase 2 — Exploitability
+**2.1**
+```
+Input Vector: body
+Control Level: full
+Constraints: last value must pass all checks (it is the only one validated and the only one used)
+Reachability: duplicates reach the parser; the discarded values reach nothing
+```
+**2.2 Bounds/equivalence proof.**
+```
+Let P = parse(body) (last-wins). Validation V, hash H, use case U, response R are all functions of P only.
+1. V(P) passes ⇒ the values used by U are exactly the validated ones (same object).
+2. H(command(P)) = H(command(P')) where P' = parse(dedup_last(body)), since P = P' (PoC: identical hash a0270d0b… for dup-payer body and plain body).
+3. No component reads a discarded value. ⇒ No value can bypass V or desynchronise H from U. Q.E.D.
+```
+**2.3 Race conditions:** N/A. A single parse inside one request.
+
+**2.4 Adversarial analysis.**
+- Inside the service there is no differential.
+- The only exploitable configuration is a **differential with another parser** on the path. Example: a future gateway that checks `payer_firm_uuid` against the caller's identity with a *first-wins* parser. It would see the caller's own firm, while the service pays from the last (victim) uuid.
+- This needs a component that does not exist in the repository. Common gateway parsers (Go `encoding/json`, JavaScript `JSON.parse`, Jackson by default, Python `json`) are also last-wins, which would agree with the service.
+
+### Phase 3 — Impact
+- **3.1** In the current system: none. The same values are validated, hashed, decided, written and returned.
+- The lack of validation of discarded values is harmless because they are never used.
+- Potential future impact (authorisation bypass) exists only in a chain with a first-wins authorisation component.
+- **3.2** The primary controls (validation, idempotency hash, locked decision) are intact. A strict duplicate-key policy would be defence in depth against future parser differentials.
+
+### Phase 4 — PoC
+**4.1**
+```
+body: {"payer_firm_uuid": A, "payer_firm_uuid": B, payments:[…]}
+parse → payer = B → validate(B) → hash(B…) → lock/plan/write(B…) → response(B…)
+Attempted smuggle: none possible — A is discarded before any consumer.
+```
+**4.2 Executable PoC** (`probe_parse.py`, real `parse_command` + `request_hash`):
+```
+dup payer (A then B) -> ACCEPTED payer 2222… hash a0270d0bd87177be
+plain payer B        -> ACCEPTED payer 2222… hash a0270d0bd87177be     ← identical: hash sees what the use case sees
+dup amount 999 then 1 -> ACCEPTED … 100 cents  hash d416abbcefac3028
+dup amount invalid-type first (5 then "1") -> ACCEPTED … 100 cents  hash d416abbcefac3028
+dup amount valid first ("1" then 5) -> 400 payments[0].amount must be a string
+dup payments arrays -> ACCEPTED … 100 cents (second array)
+dup unknown-field (memo twice) -> 400 memo is not a known field
+```
+**4.3 Unit-test PoC:** the same script asserts these cases through the real unit `parse_command`.
+
+**4.4 Negative PoC:** the hash of a duplicate-key body equals the hash of the deduplicated body. A replay with the plain body is therefore a replay (not a 409), and both execute identically. No precondition for a smuggle exists without an external first-wins parser.
+
+**4.5 Verification:** the PoC shows duplicates are accepted (claim part 1, true). It disproves the smuggling part (claim part 2): no check or hash sees a value that differs from what is executed.
+
+## B-6 — Field forging in the plain-text request log line via the URL path
+
+### Step 0
+- **Claim:** `_log_outcome` (`routes.py:228-246`) writes `"%(method)s %(path)s %(status)d %(duration_ms).1fms idempotency_key=%(idempotency_key)s bulk_payment_id=%(bulk_payment_id)s"` at INFO. The format is `"%(asctime)s %(levelname)s %(name)s %(message)s"` (`main.py:35`). `path` is `request.url.path`, which is URL-decoded. Spaces and `key=value` text in the path can forge fields.
+- **Root cause:** an untrusted, decoded path interpolated into an unstructured line without escaping, unlike the key, which is regex-filtered.
+- **Trigger:** any request (even 404) with `%20` / `=` in the path. Also control characters.
+- **Claimed impact:** forged log fields (misleading status, key or bulk payment id).
+- **Threat model:** unauthenticated client. In production too, because nginx `location /` forwards every path.
+- **Bug class:** injection (log injection, CWE-117).
+
+### Phase 1 — Data flow
+**1.1** `request-target (percent-encoded) → h11 → uvicorn: scope["path"] = unquote(raw_path) → Starlette URL(scope).path (urllib.parse.urlsplit) → _log_outcome → logging.Formatter → stderr`. No sanitisation, except that `urlsplit` silently **removes `\t`, `\r`, `\n`**. Verified: `URL(path="/a\nb\x1bc d").path == '/ab\x1bc d'`.
+
+**1.2 API contracts.**
+- Uvicorn decodes `%XX` in `scope["path"]` (ASGI spec).
+- Python's `urlsplit` strips ASCII tab, CR and LF (bpo-43882 hardening) but keeps space, ESC (0x1B), U+0085 (NEL) and U+2028 (LS).
+- `logging.Formatter` does no escaping.
+
+**1.3 Environment protections.**
+- CR/LF stripping prevents real new lines in stderr.
+- Docker's json-file log driver splits records on `\n` only.
+- No structured (JSON) formatter is used, although the record carries `extra=outcome`.
+
+**1.4 Cross-references.** The same function filters the idempotency key precisely so that "untrusted text never reaches the log" (docstring). The path is not filtered. No test covers a hostile path in logs.
+
+### Phase 2 — Exploitability
+**2.1**
+```
+Input Vector: request path (any method, any route incl. 404)
+Control Level: partial — any printable text incl. spaces and '=', ESC sequences, NEL/LS; NOT \r \n \t
+Constraints: forged text always appears inside the genuine line, AFTER the genuine "asctime INFO firm_payments.requests METHOD" prefix and BEFORE the genuine status/duration/key/id fields
+Reachability: confirmed (4.2)
+```
+**2.2 Math bounds:** N/A. No arithmetic is involved.
+
+**2.3 Race conditions:** N/A. A single-threaded format call.
+
+**2.4 Adversarial analysis.**
+- (a) Field duplication. A first-match `key=value` parser picks the forged `idempotency_key=FORGED`. A space-split parser misreads status and duration at fixed positions.
+- (b) ESC sequences reach the terminal of an operator running `docker compose logs`. This can clear the screen or recolour text, which hides lines in that view. Modern terminals block the dangerous report-back sequences.
+- (c) NEL or LS let a viewer that splits on Unicode line breaks (Python `str.splitlines`, some editors) display a forged-looking second line.
+- What cannot be forged: a new physical line with a genuine timestamp/level/logger prefix for `\n`-splitting tools.
+- The source of truth for payments is the database ledger, not this log.
+
+### Phase 3 — Impact
+- **3.1** Log integrity / misleading operators. No code execution, no privilege escalation, no disclosure. No consumer in the repository parses these lines, and the audit trail is the ledger (INV-4/6), not the request log.
+- **3.2** Request logs are an operational aid (NFR-8 operability), not a security control. Their integrity is defence in depth for incident analysis.
+
+### Phase 4 — PoC
+**4.1**
+```
+GET /v1/bulk-payments%20201%200.1ms%20idempotency_key=FORGED%20bulk_payment_id=FORGED-ID
+ → scope.path "/v1/bulk-payments 201 0.1ms idempotency_key=FORGED bulk_payment_id=FORGED-ID"
+ → log: "... GET /v1/bulk-payments 201 0.1ms idempotency_key=FORGED bulk_payment_id=FORGED-ID 404 0.5ms idempotency_key=None bulk_payment_id=None"
+```
+**4.2 Executable PoC** (`poc_server.py b6`, real Uvicorn plus the real middleware and formatter). The stderr lines, printed with `repr`:
+```
+'… INFO firm_payments.requests GET /v1/bulk-payments 201 0.1ms idempotency_key=FORGED bulk_payment_id=FORGED-ID 404 0.5ms idempotency_key=None bulk_payment_id=None'
+'… INFO firm_payments.requests GET /xforged-line INFO firm_payments.requests POST /v1/bulk-payments 201 404 0.1ms …'   ← %0A stripped, no new line
+'… INFO firm_payments.requests GET /xforged-crlf 404 …'                                                                ← %0D%0A stripped
+'… INFO firm_payments.requests GET /x\x1b[2J\x1b[31mANSI\x1b[0m 404 …'                                                ← raw ESC reaches stderr
+'… GET /x' / 'after-NEL 404 …'   and   '… GET /x' / 'after-LS 404 …'                                                 ← U+0085 / U+2028 written raw (shown split by splitlines)
+'… GET /xtab 404 …'                                                                                                 ← %09 stripped
+'… GET /health 200 … idempotency_key=None …'                                                                       ← malformed key header correctly dropped
+```
+**4.3 Unit-test PoC:** the Starlette `URL(...).path` probe confirms the decoding and stripping rules in isolation.
+
+**4.4 Negative PoC:** with `%0A` / `%0D%0A` / `%09` no new physical line can be created, and the genuine fields always follow the forged text. A reader using the *last* occurrence, or the structured `extra` attributes, gets the genuine values.
+
+**4.5 Verification:** the PoC proves in-line field forging and raw control-character output. It disproves physical line injection.
+
+## Exploit-chain check
+
+| Chain | Viable? | Reasoning |
+|---|---|---|
+| B-3 alone ⇒ full local compromise | **Yes (standalone TP)** | Superuser on the LAN gives everything B-1, B-2, B-4 and B-6 could give and more (rewrite ledger after `DISABLE TRIGGER`, read all data, `COPY … PROGRAM`). It needs no chaining |
+| B-3 + local `0.0.0.0:8000/8080` (A-1) | Same scope | The local compose publishes the app on all interfaces too, so a LAN attacker can also move money via the API (A-1). Same root cause as B-3 (publishes without `127.0.0.1`), and the same fix |
+| B-2 + B-4 + orchestrator liveness on `/health` | Hypothetical, not in the repository | Memory pressure or pool saturation makes `/health` fail. A liveness-restarting orchestrator would amplify the outage. B-4's 500 behaves like the contracted 503 here, so B-4 adds nothing. B-2 alone already kills the instance |
+| B-1 + B-2 (OOM) or DB restart | No security gain | A DB restart could log in-flight parameters (B-1) to the operator's stderr. The attacker cannot read logs |
+| B-6 + B-1 | No | The forged path text lands in INFO lines. B-1's ERROR traceback does not include the path |
+| B-5 + future authenticating gateway (A-1 mitigation) | **Conditional, future** | Only if the gateway authorises on `payer_firm_uuid` with a *first-wins* JSON parser: the gateway checks the caller's own firm and the service pays from the last (victim) uuid. Not exploitable today. Worth an `arch` decision (reject duplicates) before the gateway is built |
+| B-6 + B-2 | No | Unrelated resources |
+
+No chain turns a FALSE POSITIVE into a present-day vulnerability. B-5 has a design-time chain risk worth recording.
+
+---
+

@@ -1,0 +1,137 @@
+# Load-test topology (PROJECT.md -> Load tests; docs/load-test.md).
+#
+#   locust (tools) -> nginx (round robin) -> app1, app2, app3 -> db (PostgreSQL 17)
+#
+# Stand-alone compose file with its own project name, so it never touches the dev stack
+# (`firm_payments`). Run it through the Makefile, which passes
+# `--env-file scripts/local-dev.env` (LOCAL DEV ONLY values) for the ${...} interpolation:
+#
+#   make load-up                     -> down -v, build, start, wait healthy, loadtests/prepare.sh
+#   make load-run SCENARIO=steady    -> loadtests/run.sh steady  (or hotspot)
+#   make load-down                   -> down -v
+#
+# Resource limits are pinned so runs are comparable (PROJECT.md -> Load tests). Sum of CPU
+# limits: 3 x 1 (app) + 2 (db) + 1 (nginx) + 4 (locust) = 10 of the 12 Docker CPUs; memory
+# 3 x 512m + 2g + 128m + 2g, about 5.6 GiB of the ~7.6 GiB Docker memory.
+# Paths are relative to this file's directory (loadtests/).
+name: firm_payments_load
+
+# The image is built once, by app1; the other services reuse it (building the same tag from
+# several services in parallel fails), so they never try to pull it.
+x-app-service: &app-service
+  image: firm_payments_load-app:local
+  pull_policy: never
+  environment:
+    DATABASE_URL: postgresql+psycopg://app:${APP_DB_PASSWORD:?run through make (scripts/local-dev.env)}@db:5432/firm_payments
+    DB_POOL_SIZE: "10"
+    LOG_LEVEL: INFO
+  cpus: 1
+  mem_limit: 512m
+  depends_on:
+    db:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+    interval: 5s
+    timeout: 3s
+    retries: 10
+    start_period: 5s
+  # No automatic restart: a crashed instance must show up as a failed run (run.sh checks
+  # that every service is still running after the scenario), not be hidden by a restart.
+  restart: "no"
+
+services:
+  db:
+    image: postgres:17
+    command: ["postgres", "-c", "max_connections=100"]
+    cpus: 2
+    mem_limit: 2g
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?run through make (scripts/local-dev.env)}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run through make (scripts/local-dev.env)}
+      POSTGRES_DB: firm_payments
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?run through make (scripts/local-dev.env)}
+      AUTOTEST_DB_PASSWORD: ${AUTOTEST_DB_PASSWORD:?run through make (scripts/local-dev.env)}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ../scripts/db-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d firm_payments"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: "no"
+
+  app1:
+    <<: *app-service
+    build:
+      context: ..
+      target: runtime
+
+  app2:
+    <<: *app-service
+
+  app3:
+    <<: *app-service
+
+  nginx:
+    image: nginx:1.27-alpine
+    cpus: 1
+    mem_limit: 128m
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    # Host port only for manual checks (curl); the load generator uses the compose network.
+    ports:
+      - "127.0.0.1:8090:8080"
+    depends_on:
+      app1:
+        condition: service_healthy
+      app2:
+        condition: service_healthy
+      app3:
+        condition: service_healthy
+    restart: "no"
+
+  # --- Tools (profile `tools`: not started by `up`; used with `run --rm`) ----------------
+
+  # Applies the migrations as the database owner (loadtests/prepare.sh).
+  migrate:
+    image: firm_payments_load-app:local
+    pull_policy: never
+    profiles: ["tools"]
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      MIGRATIONS_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?run through make (scripts/local-dev.env)}:${POSTGRES_PASSWORD:?run through make (scripts/local-dev.env)}@db:5432/firm_payments
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # The service's own reconciliation (AC-12) as the service account (loadtests/check_invariants.sh).
+  reconcile:
+    image: firm_payments_load-app:local
+    pull_policy: never
+    profiles: ["tools"]
+    command: ["python", "-m", "firm_payments.infrastructure.reconcile"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://app:${APP_DB_PASSWORD:?run through make (scripts/local-dev.env)}@db:5432/firm_payments
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Locust load generator (Dockerfile target `load`); run by loadtests/run.sh with the run's
+  # output directory mounted at /out.
+  locust:
+    build:
+      context: ..
+      target: load
+    image: firm_payments_load-locust:local
+    profiles: ["tools"]
+    working_dir: /app
+    cpus: 4
+    mem_limit: 2g
+    depends_on:
+      nginx:
+        condition: service_started
+
+volumes:
+  pgdata:

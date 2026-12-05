@@ -1,0 +1,807 @@
+=== infrastructure/__init__.py
+     1	"""Infrastructure layer: configuration, database engine, tables, repositories, unit of work."""
+=== infrastructure/config.py
+     1	"""Settings read from the environment (docs/architecture.md section 8).
+     2	
+     3	``DATABASE_URL`` is required and has no default: when it is missing or blank, start-up fails
+     4	with a ``ConfigError`` naming the variable. Optional, non-secret settings with documented
+     5	defaults: ``DB_POOL_SIZE`` (positive integer, default 10) and ``LOG_LEVEL`` (one of DEBUG, INFO,
+     6	WARNING, ERROR; default INFO). An invalid optional value is an error too, never silently ignored.
+     7	"""
+     8	
+     9	import re
+    10	from collections.abc import Mapping
+    11	from dataclasses import dataclass
+    12	from typing import Final
+    13	
+    14	DEFAULT_DB_POOL_SIZE: Final = 10
+    15	DEFAULT_LOG_LEVEL: Final = "INFO"
+    16	LOG_LEVELS: Final = frozenset({"DEBUG", "INFO", "WARNING", "ERROR"})
+    17	
+    18	
+    19	class ConfigError(Exception):
+    20	    """Required configuration is missing or a value is invalid; the message names the variable.
+    21	
+    22	    The message never contains the value itself (it may be a secret).
+    23	    """
+    24	
+    25	
+    26	@dataclass(frozen=True, slots=True)
+    27	class Settings:
+    28	    """Validated service settings."""
+    29	
+    30	    database_url: str
+    31	    db_pool_size: int
+    32	    log_level: str
+    33	
+    34	    @classmethod
+    35	    def from_env(cls, environ: Mapping[str, str]) -> "Settings":
+    36	        """Build settings from ``environ`` (normally ``os.environ``).
+    37	
+    38	        Raises:
+    39	            ConfigError: ``DATABASE_URL`` missing or blank, or an optional value invalid.
+    40	        """
+    41	        database_url = environ.get("DATABASE_URL", "").strip()
+    42	        if not database_url:
+    43	            raise ConfigError("DATABASE_URL is required and must not be empty.")
+    44	        pool_size = environ.get("DB_POOL_SIZE", str(DEFAULT_DB_POOL_SIZE))
+    45	        if not re.fullmatch(r"[1-9][0-9]*", pool_size):
+    46	            raise ConfigError("DB_POOL_SIZE must be a positive integer.")
+    47	        log_level = environ.get("LOG_LEVEL", DEFAULT_LOG_LEVEL)
+    48	        if log_level not in LOG_LEVELS:
+    49	            raise ConfigError(f"LOG_LEVEL must be one of {', '.join(sorted(LOG_LEVELS))}.")
+    50	        return cls(database_url=database_url, db_pool_size=int(pool_size), log_level=log_level)
+=== infrastructure/db.py
+     1	"""Database engine with its connection pool and per-connection timeouts.
+     2	
+     3	Pool per instance (docs/architecture.md section 6): ``pool_size`` from settings,
+     4	``max_overflow = 0``, ``pool_timeout = 2 s``, ``pool_pre_ping``. Every connection sets
+     5	``lock_timeout = 2s``, ``statement_timeout = 5s`` and ``idle_in_transaction_session_timeout =
+     6	10s`` through libpq ``options``. Isolation stays at the default READ COMMITTED.
+     7	"""
+     8	
+     9	from typing import Final
+    10	
+    11	from sqlalchemy import Engine, create_engine, text
+    12	from sqlalchemy.exc import OperationalError
+    13	
+    14	from firm_payments.infrastructure.config import Settings
+    15	
+    16	POOL_TIMEOUT_SECONDS: Final = 2
+    17	LOCK_TIMEOUT: Final = "2s"
+    18	STATEMENT_TIMEOUT: Final = "5s"
+    19	IDLE_IN_TRANSACTION_SESSION_TIMEOUT: Final = "10s"
+    20	
+    21	
+    22	def create_db_engine(settings: Settings) -> Engine:
+    23	    """Create the SQLAlchemy engine (psycopg 3 driver) with the pool and timeouts above."""
+    24	    timeouts = (
+    25	        f"-c lock_timeout={LOCK_TIMEOUT}"
+    26	        f" -c statement_timeout={STATEMENT_TIMEOUT}"
+    27	        f" -c idle_in_transaction_session_timeout={IDLE_IN_TRANSACTION_SESSION_TIMEOUT}"
+    28	    )
+    29	    return create_engine(
+    30	        settings.database_url,
+    31	        pool_size=settings.db_pool_size,
+    32	        max_overflow=0,
+    33	        pool_timeout=POOL_TIMEOUT_SECONDS,
+    34	        pool_pre_ping=True,
+    35	        connect_args={"options": timeouts},
+    36	    )
+    37	
+    38	
+    39	def check_database(engine: Engine) -> bool:
+    40	    """Return ``True`` if a trivial query succeeds, ``False`` if the database is unreachable.
+    41	
+    42	    Only database connectivity errors count as unreachable; other errors propagate.
+    43	    """
+    44	    try:
+    45	        with engine.connect() as connection:
+    46	            connection.execute(text("SELECT 1"))
+    47	    except OperationalError:
+    48	        return False
+    49	    return True
+=== infrastructure/reconcile.py
+     1	"""Ledger reconciliation: proves that balances are a projection of the ledger (AC-12).
+     2	
+     3	Checks, with read-only queries on one connection (run it when no requests are in flight):
+     4	1. every firm: ``balance_cents = opening_balance_cents + sum(ledger_entries.amount_cents)``;
+     5	2. every bulk payment: its entries sum to zero and its debit entry equals ``-total_cents``;
+     6	3. the sum of all balances equals the sum of all opening balances.
+     7	
+     8	Run: ``python -m firm_payments.infrastructure.reconcile`` (uses ``DATABASE_URL``); prints a
+     9	summary and every mismatch; exit code 0 when consistent, 1 on any mismatch, 2 on missing
+    10	configuration or an unreachable database.
+    11	"""
+    12	
+    13	import os
+    14	import sys
+    15	from collections.abc import Mapping
+    16	from dataclasses import dataclass
+    17	from typing import Final
+    18	
+    19	from sqlalchemy import Connection, create_engine, func, select
+    20	from sqlalchemy.exc import OperationalError
+    21	
+    22	from firm_payments.infrastructure.config import ConfigError, Settings
+    23	from firm_payments.infrastructure.tables import bulk_payments, firms, ledger_entries
+    24	
+    25	CHECK_FIRM_BALANCE: Final = "firm_balance"
+    26	"""Check 1. Subject: the firm uuid; expected: opening balance + entries; actual: balance."""
+    27	CHECK_ENTRIES_SUM_TO_ZERO: Final = "entries_sum_to_zero"
+    28	"""Check 2a. Subject: the bulk payment uuid; expected: 0; actual: sum of its entries."""
+    29	CHECK_DEBIT_EQUALS_TOTAL: Final = "debit_equals_total"
+    30	"""Check 2b. Subject: the bulk payment uuid; expected: -total_cents; actual: sum of its debit
+    31	entries (entries without a payment)."""
+    32	CHECK_TOTAL_CONSERVED: Final = "total_conserved"
+    33	"""Check 3. Subject: ``ALL_FIRMS``; expected: sum of opening balances; actual: sum of balances."""
+    34	ALL_FIRMS: Final = "all firms"
+    35	"""Subject of ``CHECK_TOTAL_CONSERVED``."""
+    36	
+    37	
+    38	@dataclass(frozen=True, slots=True)
+    39	class Mismatch:
+    40	    """One failed check: ``check`` is one of the ``CHECK_*`` names, ``subject`` the firm uuid,
+    41	    bulk payment uuid or ``ALL_FIRMS`` (lowercase hyphenated uuid strings); amounts in cents.
+    42	    """
+    43	
+    44	    check: str
+    45	    subject: str
+    46	    expected: int
+    47	    actual: int
+    48	
+    49	
+    50	@dataclass(frozen=True, slots=True)
+    51	class ReconciliationReport:
+    52	    """Result of a reconciliation run; consistent when ``mismatches`` is empty."""
+    53	
+    54	    firms_checked: int
+    55	    bulk_payments_checked: int
+    56	    mismatches: tuple[Mismatch, ...]
+    57	
+    58	    @property
+    59	    def ok(self) -> bool:
+    60	        """``True`` when no check failed."""
+    61	        return not self.mismatches
+    62	
+    63	
+    64	def reconcile(connection: Connection) -> ReconciliationReport:
+    65	    """Run all checks on ``connection`` and return the report (never writes).
+    66	
+    67	    Mismatches are ordered by check (1, 2a, 2b, 3), then by subject id. Needs only ``SELECT``
+    68	    privileges (the service account ``app`` or ``autotest_reader`` suffice).
+    69	    """
+    70	    mismatches: list[Mismatch] = []
+    71	
+    72	    # 1. Every firm: balance == opening balance + sum of its entries.
+    73	    entries_per_firm = (
+    74	        select(
+    75	            ledger_entries.c.firm_id,
+    76	            func.sum(ledger_entries.c.amount_cents).label("entries_cents"),
+    77	        )
+    78	        .group_by(ledger_entries.c.firm_id)
+    79	        .subquery()
+    80	    )
+    81	    firm_rows = (
+    82	        connection.execute(
+    83	            select(
+    84	                firms.c.uuid,
+    85	                firms.c.opening_balance_cents + func.coalesce(entries_per_firm.c.entries_cents, 0),
+    86	                firms.c.balance_cents,
+    87	            )
+    88	            .outerjoin(entries_per_firm, entries_per_firm.c.firm_id == firms.c.id)
+    89	            .order_by(firms.c.id)
+    90	        )
+    91	        .tuples()
+    92	        .all()
+    93	    )
+    94	    mismatches.extend(
+    95	        Mismatch(CHECK_FIRM_BALANCE, str(firm_uuid), int(expected), int(actual))
+    96	        for firm_uuid, expected, actual in firm_rows
+    97	        if expected != actual
+    98	    )
+    99	
+   100	    # 2. Every bulk payment: entries sum to zero (2a); the debit equals -total_cents (2b).
+   101	    debit = func.sum(ledger_entries.c.amount_cents).filter(ledger_entries.c.payment_id.is_(None))
+   102	    bulk_rows = (
+   103	        connection.execute(
+   104	            select(
+   105	                bulk_payments.c.uuid,
+   106	                bulk_payments.c.total_cents,
+   107	                func.coalesce(func.sum(ledger_entries.c.amount_cents), 0),
+   108	                func.coalesce(debit, 0),
+   109	            )
+   110	            .outerjoin(ledger_entries, ledger_entries.c.bulk_payment_id == bulk_payments.c.id)
+   111	            .group_by(bulk_payments.c.id)
+   112	            .order_by(bulk_payments.c.id)
+   113	        )
+   114	        .tuples()
+   115	        .all()
+   116	    )
+   117	    mismatches.extend(
+   118	        Mismatch(CHECK_ENTRIES_SUM_TO_ZERO, str(bulk_uuid), 0, int(entries_sum))
+   119	        for bulk_uuid, _total, entries_sum, _debit in bulk_rows
+   120	        if entries_sum != 0
+   121	    )
+   122	    mismatches.extend(
+   123	        Mismatch(CHECK_DEBIT_EQUALS_TOTAL, str(bulk_uuid), -total, int(debit_sum))
+   124	        for bulk_uuid, total, _entries_sum, debit_sum in bulk_rows
+   125	        if debit_sum != -total
+   126	    )
+   127	
+   128	    # 3. Money is conserved: sum of balances == sum of opening balances.
+   129	    opening_total, balance_total = (
+   130	        connection.execute(
+   131	            select(
+   132	                func.coalesce(func.sum(firms.c.opening_balance_cents), 0),
+   133	                func.coalesce(func.sum(firms.c.balance_cents), 0),
+   134	            )
+   135	        )
+   136	        .tuples()
+   137	        .one()
+   138	    )
+   139	    if opening_total != balance_total:
+   140	        mismatches.append(
+   141	            Mismatch(CHECK_TOTAL_CONSERVED, ALL_FIRMS, int(opening_total), int(balance_total))
+   142	        )
+   143	
+   144	    return ReconciliationReport(
+   145	        firms_checked=len(firm_rows),
+   146	        bulk_payments_checked=len(bulk_rows),
+   147	        mismatches=tuple(mismatches),
+   148	    )
+   149	
+   150	
+   151	def main(environ: Mapping[str, str]) -> int:
+   152	    """Command-line entry point: reconcile the database at ``DATABASE_URL``; return exit code.
+   153	
+   154	    Exit codes: 0 when every check passes; 1 on any mismatch (summary and mismatches on
+   155	    stdout); 2 on missing configuration or when the database is not reachable
+   156	    (``OperationalError``). On exit code 2 exactly one ``reconcile: ...`` line goes to stderr
+   157	    and nothing to stdout; the driver message is not printed because it names the host and
+   158	    port. Any other error propagates.
+   159	    """
+   160	    try:
+   161	        settings = Settings.from_env(environ)
+   162	    except ConfigError as error:
+   163	        sys.stderr.write(f"reconcile: {error}\n")
+   164	        return 2
+   165	    engine = create_engine(settings.database_url)
+   166	    try:
+   167	        with engine.connect() as connection:
+   168	            report = reconcile(connection)
+   169	    except OperationalError:
+   170	        sys.stderr.write("reconcile: database is not reachable\n")
+   171	        return 2
+   172	    finally:
+   173	        engine.dispose()
+   174	    sys.stdout.write(
+   175	        f"reconcile: {report.firms_checked} firms, {report.bulk_payments_checked} bulk payments, "
+   176	        f"{len(report.mismatches)} mismatches\n"
+   177	    )
+   178	    for mismatch in report.mismatches:
+   179	        sys.stdout.write(
+   180	            f"MISMATCH {mismatch.check} {mismatch.subject}: "
+   181	            f"expected {mismatch.expected}, actual {mismatch.actual}\n"
+   182	        )
+   183	    return 0 if report.ok else 1
+   184	
+   185	
+   186	if __name__ == "__main__":
+   187	    sys.exit(main(os.environ))
+=== infrastructure/repositories.py
+     1	"""SQL implementations of the application ports, bound to one open connection (transaction).
+     2	
+     3	Every statement uses SQLAlchemy Core with bound parameters; no SQL is built from input by
+     4	string formatting. Statements follow docs/architecture.md section 6: key claim with
+     5	``INSERT ... ON CONFLICT (key) DO NOTHING RETURNING key``; firm lock with
+     6	``SELECT ... WHERE uuid IN (...) ORDER BY id FOR UPDATE`` (one statement, primary-key order);
+     7	balances with one ``UPDATE ... FROM (VALUES ...)``; one multi-row insert per table.
+     8	Database timeouts, deadlocks and lost connections are translated into ``ServiceBusy``.
+     9	"""
+    10	
+    11	from collections.abc import Iterator, Mapping
+    12	from contextlib import contextmanager
+    13	from datetime import UTC, datetime
+    14	from typing import Any, Final
+    15	from uuid import UUID, uuid4
+    16	
+    17	import psycopg
+    18	from sqlalchemy import BigInteger, Connection, column, insert, select, update, values
+    19	from sqlalchemy.dialects.postgresql import insert as pg_insert
+    20	from sqlalchemy.exc import OperationalError
+    21	from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+    22	
+    23	from firm_payments.application.dto import (
+    24	    BulkPaymentResult,
+    25	    CreatedPayment,
+    26	    Denial,
+    27	    Outcome,
+    28	    StoredOutcome,
+    29	)
+    30	from firm_payments.application.ports import ServiceBusy
+    31	from firm_payments.domain.firm import Firm
+    32	from firm_payments.domain.money import Money
+    33	from firm_payments.domain.transfer import TransferPlan
+    34	from firm_payments.infrastructure.tables import (
+    35	    bulk_payments,
+    36	    firms,
+    37	    idempotency_keys,
+    38	    ledger_entries,
+    39	    payments,
+    40	)
+    41	
+    42	BUSY_SQLSTATES: Final = frozenset({"55P03", "57014", "40P01"})
+    43	"""Server errors that mean "busy, retry": lock timeout, statement timeout, deadlock."""
+    44	
+    45	
+    46	@contextmanager
+    47	def service_busy_on_database_contention() -> Iterator[None]:
+    48	    """Translate database contention and unavailability raised inside the block into
+    49	    ``ServiceBusy`` (the original error is chained as ``__cause__``).
+    50	
+    51	    Busy means: no pooled connection within the pool timeout; an ``OperationalError`` whose
+    52	    SQLSTATE is in ``BUSY_SQLSTATES``; or an ``OperationalError`` without a SQLSTATE, which the
+    53	    driver raises when the server cannot be reached or the connection is lost. Every other error
+    54	    (constraint violations included) propagates unchanged. The caller's transaction is rolled
+    55	    back by the unit of work, so nothing is written.
+    56	    """
+    57	    try:
+    58	        yield
+    59	    except PoolTimeoutError as error:
+    60	        raise ServiceBusy from error
+    61	    except OperationalError as error:
+    62	        sqlstate = error.orig.sqlstate if isinstance(error.orig, psycopg.Error) else None
+    63	        if sqlstate is None or sqlstate in BUSY_SQLSTATES:
+    64	            raise ServiceBusy from error
+    65	        raise
+    66	
+    67	
+    68	def _result_to_json(result: BulkPaymentResult) -> dict[str, Any]:
+    69	    """Encode an accepted result for the ``outcome`` JSONB column (money in integer cents)."""
+    70	    return {
+    71	        "bulk_payment_id": str(result.bulk_payment_id),
+    72	        "payer_uuid": str(result.payer_uuid),
+    73	        "total_cents": result.total.cents,
+    74	        "payments": [
+    75	            {
+    76	                "id": payment.id,
+    77	                "payee_uuid": str(payment.payee_uuid),
+    78	                "amount_cents": payment.amount.cents,
+    79	                "description": payment.description,
+    80	            }
+    81	            for payment in result.payments
+    82	        ],
+    83	        "created_at": result.created_at.isoformat(),
+    84	    }
+    85	
+    86	
+    87	def _result_from_json(data: dict[str, Any]) -> BulkPaymentResult:
+    88	    """Decode what ``_result_to_json`` stored back into an equal ``BulkPaymentResult``."""
+    89	    return BulkPaymentResult(
+    90	        bulk_payment_id=UUID(data["bulk_payment_id"]),
+    91	        payer_uuid=UUID(data["payer_uuid"]),
+    92	        total=Money(int(data["total_cents"])),
+    93	        payments=tuple(
+    94	            CreatedPayment(
+    95	                id=int(payment["id"]),
+    96	                payee_uuid=UUID(payment["payee_uuid"]),
+    97	                amount=Money(int(payment["amount_cents"])),
+    98	                description=str(payment["description"]),
+    99	            )
+   100	            for payment in data["payments"]
+   101	        ),
+   102	        created_at=datetime.fromisoformat(data["created_at"]),
+   103	    )
+   104	
+   105	
+   106	def _denial_to_json(denial: Denial) -> dict[str, Any]:
+   107	    """Encode a denial for the ``outcome`` JSONB column as ``{"code", "message"}``."""
+   108	    return {"code": denial.code, "message": denial.message}
+   109	
+   110	
+   111	def _outcome_to_json(outcome: Outcome) -> dict[str, Any]:
+   112	    """Encode any outcome for the ``outcome`` JSONB column (see ``_outcome_from_json``)."""
+   113	    if isinstance(outcome, Denial):
+   114	        return _denial_to_json(outcome)
+   115	    return _result_to_json(outcome)
+   116	
+   117	
+   118	def _outcome_from_json(data: dict[str, Any]) -> Outcome:
+   119	    """Decode a stored outcome: a denial has ``code``, an accepted result never has it."""
+   120	    if "code" in data:
+   121	        return Denial(code=data["code"], message=str(data["message"]))
+   122	    return _result_from_json(data)
+   123	
+   124	
+   125	class SqlIdempotencyRepository:
+   126	    """``IdempotencyRepository`` on table ``idempotency_keys``.
+   127	
+   128	    Outcomes are stored as JSONB and read back into equal ``Outcome`` values (money as integer
+   129	    cents, uuids as strings, ``created_at`` as ISO 8601 with time zone).
+   130	    """
+   131	
+   132	    def __init__(self, connection: Connection) -> None:
+   133	        """Bind to the unit of work's connection."""
+   134	        self._connection = connection
+   135	
+   136	    def claim(self, key: str, request_hash: str) -> bool:
+   137	        """See ``IdempotencyRepository.claim``."""
+   138	        statement = (
+   139	            pg_insert(idempotency_keys)
+   140	            .values(key=key, request_hash=request_hash)
+   141	            .on_conflict_do_nothing(index_elements=[idempotency_keys.c.key])
+   142	            .returning(idempotency_keys.c.key)
+   143	        )
+   144	        with service_busy_on_database_contention():
+   145	            return self._connection.execute(statement).first() is not None
+   146	
+   147	    def get(self, key: str) -> StoredOutcome:
+   148	        """See ``IdempotencyRepository.get``."""
+   149	        with service_busy_on_database_contention():
+   150	            stored_hash, outcome = (
+   151	                self._connection.execute(
+   152	                    select(idempotency_keys.c.request_hash, idempotency_keys.c.outcome).where(
+   153	                        idempotency_keys.c.key == key
+   154	                    )
+   155	                )
+   156	                .tuples()
+   157	                .one()
+   158	            )
+   159	        if outcome is None:
+   160	            return StoredOutcome(request_hash=stored_hash, outcome=None)
+   161	        return StoredOutcome(request_hash=stored_hash, outcome=_outcome_from_json(outcome))
+   162	
+   163	    def save_outcome(self, key: str, outcome: Outcome) -> None:
+   164	        """See ``IdempotencyRepository.save_outcome``."""
+   165	        with service_busy_on_database_contention():
+   166	            self._connection.execute(
+   167	                update(idempotency_keys)
+   168	                .where(idempotency_keys.c.key == key)
+   169	                .values(outcome=_outcome_to_json(outcome))
+   170	            )
+   171	
+   172	
+   173	class SqlFirmRepository:
+   174	    """``FirmRepository`` on table ``firms``."""
+   175	
+   176	    def __init__(self, connection: Connection) -> None:
+   177	        """Bind to the unit of work's connection."""
+   178	        self._connection = connection
+   179	
+   180	    def lock_by_uuids(self, uuids: frozenset[UUID]) -> Mapping[UUID, Firm]:
+   181	        """See ``FirmRepository.lock_by_uuids``."""
+   182	        with service_busy_on_database_contention():
+   183	            rows = self._connection.execute(
+   184	                select(firms.c.id, firms.c.uuid, firms.c.balance_cents)
+   185	                .where(firms.c.uuid.in_(uuids))
+   186	                .order_by(firms.c.id)
+   187	                .with_for_update()
+   188	            ).tuples()
+   189	            return {
+   190	                firm_uuid: Firm(id=firm_id, uuid=firm_uuid, balance=Money(cents))
+   191	                for firm_id, firm_uuid, cents in rows
+   192	            }
+   193	
+   194	    def set_balances(self, new_balances: tuple[tuple[int, int], ...]) -> None:
+   195	        """See ``FirmRepository.set_balances``."""
+   196	        new = values(
+   197	            column("id", BigInteger), column("cents", BigInteger), name="new_balances"
+   198	        ).data(list(new_balances))
+   199	        with service_busy_on_database_contention():
+   200	            self._connection.execute(
+   201	                update(firms).where(firms.c.id == new.c.id).values(balance_cents=new.c.cents)
+   202	            )
+   203	
+   204	
+   205	class SqlTransferRepository:
+   206	    """``TransferRepository`` on tables ``bulk_payments``, ``payments``, ``ledger_entries``."""
+   207	
+   208	    def __init__(self, connection: Connection) -> None:
+   209	        """Bind to the unit of work's connection."""
+   210	        self._connection = connection
+   211	
+   212	    def add(self, plan: TransferPlan, idempotency_key: str) -> BulkPaymentResult:
+   213	        """See ``TransferRepository.add``."""
+   214	        with service_busy_on_database_contention():
+   215	            # 1. The bulk payment: one ledger transaction, linked to the idempotency key.
+   216	            bulk_id, bulk_uuid, created_at = (
+   217	                self._connection.execute(
+   218	                    insert(bulk_payments)
+   219	                    .values(
+   220	                        uuid=uuid4(),
+   221	                        payer_firm_id=plan.payer.id,
+   222	                        total_cents=plan.total.cents,
+   223	                        idempotency_key=idempotency_key,
+   224	                    )
+   225	                    .returning(bulk_payments.c.id, bulk_payments.c.uuid, bulk_payments.c.created_at)
+   226	                )
+   227	                .tuples()
+   228	                .one()
+   229	            )
+   230	            # 2. The payments, in request order (payee ids of the rows already locked).
+   231	            payee_uuids = {order.payee_uuid for order in plan.orders}
+   232	            firm_ids = dict(
+   233	                self._connection.execute(
+   234	                    select(firms.c.uuid, firms.c.id).where(firms.c.uuid.in_(payee_uuids))
+   235	                )
+   236	                .tuples()
+   237	                .all()
+   238	            )
+   239	            payment_rows = [
+   240	                {
+   241	                    "payer_firm_id": plan.payer.id,
+   242	                    "payee_firm_id": firm_ids[order.payee_uuid],
+   243	                    "amount_cents": order.amount.cents,
+   244	                    "description": order.description,
+   245	                    "bulk_payment_id": bulk_id,
+   246	                }
+   247	                for order in plan.orders
+   248	            ]
+   249	            payment_ids = (
+   250	                self._connection.execute(
+   251	                    insert(payments).returning(payments.c.id, sort_by_parameter_order=True),
+   252	                    payment_rows,
+   253	                )
+   254	                .scalars()
+   255	                .all()
+   256	            )
+   257	            # 3. The ledger entries: one debit of -total, one credit per payment; they sum to zero.
+   258	            debit = {
+   259	                "bulk_payment_id": bulk_id,
+   260	                "firm_id": plan.payer.id,
+   261	                "payment_id": None,
+   262	                "amount_cents": -plan.total.cents,
+   263	            }
+   264	            credits = [
+   265	                {
+   266	                    "bulk_payment_id": bulk_id,
+   267	                    "firm_id": row["payee_firm_id"],
+   268	                    "payment_id": payment_id,
+   269	                    "amount_cents": row["amount_cents"],
+   270	                }
+   271	                for row, payment_id in zip(payment_rows, payment_ids, strict=True)
+   272	            ]
+   273	            self._connection.execute(insert(ledger_entries), [debit, *credits])
+   274	        return BulkPaymentResult(
+   275	            bulk_payment_id=bulk_uuid,
+   276	            payer_uuid=plan.payer.uuid,
+   277	            total=plan.total,
+   278	            payments=tuple(
+   279	                CreatedPayment(
+   280	                    id=payment_id,
+   281	                    payee_uuid=order.payee_uuid,
+   282	                    amount=order.amount,
+   283	                    description=order.description,
+   284	                )
+   285	                for order, payment_id in zip(plan.orders, payment_ids, strict=True)
+   286	            ),
+   287	            created_at=created_at.astimezone(UTC),
+   288	        )
+=== infrastructure/tables.py
+     1	"""SQLAlchemy Core table definitions mirroring migration ``0001`` (for building queries only).
+     2	
+     3	The migrations are the source of truth for the schema; these definitions are never used to
+     4	create tables. Constraints that only the database enforces (CHECKs, the append-only trigger)
+     5	are documented in migrations/versions/0001_initial_schema.py.
+     6	"""
+     7	
+     8	from sqlalchemy import (
+     9	    BigInteger,
+    10	    Column,
+    11	    DateTime,
+    12	    ForeignKey,
+    13	    Identity,
+    14	    MetaData,
+    15	    Table,
+    16	    Text,
+    17	    Uuid,
+    18	)
+    19	from sqlalchemy.dialects.postgresql import JSONB
+    20	
+    21	metadata = MetaData()
+    22	
+    23	firms = Table(
+    24	    "firms",
+    25	    metadata,
+    26	    Column("id", BigInteger, Identity(always=True), primary_key=True),
+    27	    Column("name", Text, nullable=False),
+    28	    Column("balance_cents", BigInteger, nullable=False),
+    29	    Column("uuid", Uuid(as_uuid=True), nullable=False, unique=True),
+    30	    Column("opening_balance_cents", BigInteger, nullable=False),
+    31	)
+    32	
+    33	idempotency_keys = Table(
+    34	    "idempotency_keys",
+    35	    metadata,
+    36	    Column("key", Text, primary_key=True),
+    37	    Column("request_hash", Text, nullable=False),
+    38	    Column("outcome", JSONB, nullable=True),
+    39	    Column("created_at", DateTime(timezone=True), nullable=False),
+    40	)
+    41	
+    42	bulk_payments = Table(
+    43	    "bulk_payments",
+    44	    metadata,
+    45	    Column("id", BigInteger, Identity(always=True), primary_key=True),
+    46	    Column("uuid", Uuid(as_uuid=True), nullable=False, unique=True),
+    47	    Column("payer_firm_id", BigInteger, ForeignKey("firms.id"), nullable=False),
+    48	    Column("total_cents", BigInteger, nullable=False),
+    49	    Column(
+    50	        "idempotency_key",
+    51	        Text,
+    52	        ForeignKey("idempotency_keys.key"),
+    53	        nullable=False,
+    54	        unique=True,
+    55	    ),
+    56	    Column("created_at", DateTime(timezone=True), nullable=False),
+    57	)
+    58	
+    59	payments = Table(
+    60	    "payments",
+    61	    metadata,
+    62	    Column("id", BigInteger, Identity(always=True), primary_key=True),
+    63	    Column("payer_firm_id", BigInteger, ForeignKey("firms.id"), nullable=False),
+    64	    Column("payee_firm_id", BigInteger, ForeignKey("firms.id"), nullable=False),
+    65	    Column("amount_cents", BigInteger, nullable=False),
+    66	    Column("description", Text, nullable=False),
+    67	    Column("bulk_payment_id", BigInteger, ForeignKey("bulk_payments.id"), nullable=False),
+    68	    Column("created_at", DateTime(timezone=True), nullable=False),
+    69	)
+    70	
+    71	ledger_entries = Table(
+    72	    "ledger_entries",
+    73	    metadata,
+    74	    Column("id", BigInteger, Identity(always=True), primary_key=True),
+    75	    Column("bulk_payment_id", BigInteger, ForeignKey("bulk_payments.id"), nullable=False),
+    76	    Column("firm_id", BigInteger, ForeignKey("firms.id"), nullable=False),
+    77	    Column("payment_id", BigInteger, ForeignKey("payments.id"), nullable=True),
+    78	    Column("amount_cents", BigInteger, nullable=False),
+    79	    Column("created_at", DateTime(timezone=True), nullable=False),
+    80	)
+=== infrastructure/unit_of_work.py
+     1	"""``SqlUnitOfWork``: one request = one database transaction (``engine.begin()``-style).
+     2	
+     3	Entering checks out a pooled connection and begins a transaction; ``commit`` commits it;
+     4	leaving the block without ``commit`` or with an exception rolls back and returns the connection.
+     5	Pool timeouts and database timeouts surface as ``ServiceBusy``.
+     6	"""
+     7	
+     8	from types import TracebackType
+     9	from typing import Self
+    10	
+    11	from sqlalchemy import Connection, Engine, RootTransaction
+    12	
+    13	from firm_payments.infrastructure.repositories import (
+    14	    SqlFirmRepository,
+    15	    SqlIdempotencyRepository,
+    16	    SqlTransferRepository,
+    17	    service_busy_on_database_contention,
+    18	)
+    19	
+    20	
+    21	class SqlUnitOfWork:
+    22	    """``UnitOfWork`` over a SQLAlchemy engine. Not reusable: create one per request.
+    23	
+    24	    The connection, the transaction and the repositories exist only between ``__enter__`` and
+    25	    ``__exit__``; using a repository outside the block raises ``AttributeError``.
+    26	    """
+    27	
+    28	    _connection: Connection
+    29	    _transaction: RootTransaction
+    30	    _firms: SqlFirmRepository
+    31	    _transfers: SqlTransferRepository
+    32	    _idempotency: SqlIdempotencyRepository
+    33	
+    34	    def __init__(self, engine: Engine) -> None:
+    35	        """Keep the engine; no connection is taken until the block is entered."""
+    36	        self._engine = engine
+    37	
+    38	    @property
+    39	    def firms(self) -> SqlFirmRepository:
+    40	        """Firm repository on this transaction's connection (only inside the block)."""
+    41	        return self._firms
+    42	
+    43	    @property
+    44	    def transfers(self) -> SqlTransferRepository:
+    45	        """Transfer repository on this transaction's connection (only inside the block)."""
+    46	        return self._transfers
+    47	
+    48	    @property
+    49	    def idempotency(self) -> SqlIdempotencyRepository:
+    50	        """Idempotency repository on this transaction's connection (only inside the block)."""
+    51	        return self._idempotency
+    52	
+    53	    def __enter__(self) -> Self:
+    54	        """Check out a connection and begin the transaction.
+    55	
+    56	        Raises:
+    57	            ServiceBusy: no pooled connection within the pool timeout, or the database cannot
+    58	                be reached.
+    59	        """
+    60	        with service_busy_on_database_contention():
+    61	            self._connection = self._engine.connect()
+    62	        self._transaction = self._connection.begin()
+    63	        self._firms = SqlFirmRepository(self._connection)
+    64	        self._transfers = SqlTransferRepository(self._connection)
+    65	        self._idempotency = SqlIdempotencyRepository(self._connection)
+    66	        return self
+    67	
+    68	    def __exit__(
+    69	        self,
+    70	        exc_type: type[BaseException] | None,
+    71	        exc: BaseException | None,
+    72	        traceback: TracebackType | None,
+    73	    ) -> None:
+    74	        """Roll back unless committed, release the connection; never suppress exceptions."""
+    75	        try:
+    76	            # Closing the root transaction rolls it back if it was not committed (no-op if it was).
+    77	            self._transaction.close()
+    78	        finally:
+    79	            self._connection.close()
+    80	
+    81	    def commit(self) -> None:
+    82	        """Commit the transaction."""
+    83	        self._transaction.commit()
+=== main.py
+     1	"""Composition root: settings -> engine -> unit of work factory -> use case -> HTTP app.
+     2	
+     3	The only module that sees every layer. Started by Uvicorn as an application factory:
+     4	``uvicorn --factory firm_payments.main:create_app``. A missing ``DATABASE_URL`` stops start-up
+     5	with a message naming the variable (AC-16).
+     6	"""
+     7	
+     8	import logging
+     9	import os
+    10	from functools import partial
+    11	from typing import Final
+    12	
+    13	from fastapi import FastAPI
+    14	
+    15	from firm_payments.application.make_bulk_payment import MakeBulkPayment
+    16	from firm_payments.infrastructure.config import Settings
+    17	from firm_payments.infrastructure.db import check_database, create_db_engine
+    18	from firm_payments.infrastructure.unit_of_work import SqlUnitOfWork
+    19	from firm_payments.interface.routes import build_http_app
+    20	
+    21	
+    22	def build_app(settings: Settings) -> FastAPI:
+    23	    """Wire the application for ``settings``: engine, ``SqlUnitOfWork``, routes.
+    24	
+    25	    The engine's connection pool is disposed when the application shuts down.
+    26	    """
+    27	    engine = create_db_engine(settings)
+    28	    return build_http_app(
+    29	        MakeBulkPayment(partial(SqlUnitOfWork, engine)),
+    30	        partial(check_database, engine),
+    31	        on_shutdown=engine.dispose,
+    32	    )
+    33	
+    34	
+    35	LOG_FORMAT: Final = "%(asctime)s %(levelname)s %(name)s %(message)s"
+    36	"""Format of every service log line (stderr)."""
+    37	
+    38	
+    39	def configure_logging(log_level: str) -> None:
+    40	    """Send ``firm_payments`` logs at ``log_level`` (``Settings.log_level``) and above to stderr.
+    41	
+    42	    Called once by ``create_app``, not by ``build_app`` (tests configure capture themselves).
+    43	    Records still propagate to the root logger; Uvicorn's default configuration attaches no root
+    44	    handler, so each line is written once.
+    45	    """
+    46	    handler = logging.StreamHandler()  # stderr
+    47	    handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    48	    service_logger = logging.getLogger("firm_payments")
+    49	    service_logger.addHandler(handler)
+    50	    service_logger.setLevel(log_level)
+    51	
+    52	
+    53	def create_app() -> FastAPI:
+    54	    """Uvicorn factory: read ``Settings`` from ``os.environ``, configure logging, build the app.
+    55	
+    56	    Raises:
+    57	        ConfigError: required configuration is missing or invalid.
+    58	    """
+    59	    settings = Settings.from_env(os.environ)
+    60	    configure_logging(settings.log_level)
+    61	    return build_app(settings)

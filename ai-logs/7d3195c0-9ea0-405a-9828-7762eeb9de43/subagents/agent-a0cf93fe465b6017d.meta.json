@@ -1,0 +1,1 @@
+{"agentType":"implementer","isBuiltIn":false,"launchedWithDefaults":true,"description":"Fix reconcile exit on unreachable DB","toolUseId":"toolu_018sRn9qDReTVQdmSpT1MrDp","spawnDepth":1,"requestShape":"background","requestNonInteractive":true,"model":"claude-opus-5-5","modelNotNamed":true,"pickedEffortModel":"claude-opus-5-5","finished":true}

@@ -1,0 +1,459 @@
+# Traceability — acceptance criteria and invariants → tests
+
+Maintained by `test-writer`. One section per todo item; test ids are `file::test` (parametrised
+cases collapsed). Invariants (INV-n) refer to `docs/security-model.md` section 4.
+
+## SETUP-1 — project setup, database schema, seed (AC: SETUP)
+
+All tests run against the real PostgreSQL 17 test database `firm_payments_test`
+(`make test`); the session migrates it from a clean state (`downgrade base` → `upgrade head`).
+
+| Requirement (SETUP-1 / design) | Tests |
+|---|---|
+| Test infrastructure: clean-state migration, rolled-back owner/app connections, `*_test` safety guard, layout `tests/{unit,integration,api}` | `tests/conftest.py` (fixtures `migrated_database`, `clean_database`, `owner_conn`, `app_conn`, `owner_engine`, `app_engine`); used by every test below |
+| Schema: exactly the designed tables; columns 64-bit `BIGINT`, native `UUID`, `JSONB`, `timestamptz DEFAULT now()`; identity `ALWAYS` (architecture §5) | `tests/integration/test_schema_catalog.py::test_public_schema_has_exactly_the_designed_tables_plus_alembic_version`, `::test_table_columns_have_the_designed_types_nullability_identity_and_defaults`, `::test_database_is_at_revision_0001_after_migration`; `tests/integration/test_schema_constraints.py::test_firm_id_is_generated_always_and_rejects_an_explicit_value`, `::test_firm_rejects_null_in_every_required_column`, `::test_idempotency_key_rejects_null_request_hash`, `::test_idempotency_outcome_is_nullable_and_created_at_defaults_to_transaction_time`, `::test_payment_created_at_defaults_to_transaction_time`, `::test_firm_uuid_matches_regardless_of_letter_case` |
+| CHECK constraints (catalog) | `tests/integration/test_schema_catalog.py::test_check_constraints_are_exactly_the_designed_ones` |
+| INV-1 balance ≥ 0 / INV-2 balance ≤ 9e18 (firms, opening balance) | `tests/integration/test_schema_constraints.py::test_firm_accepts_balance_and_opening_balance_at_the_bounds`, `::test_firm_rejects_balance_outside_the_bounds_and_writes_nothing`, `::test_debit_that_would_make_a_balance_negative_is_rejected_and_balance_is_unchanged`, `::test_credit_that_would_exceed_the_balance_limit_is_rejected_and_balance_is_unchanged` |
+| INV-11 amounts 1..1e11, total > 0 | `tests/integration/test_schema_constraints.py::test_payment_accepts_amounts_within_the_bounds`, `::test_payment_rejects_amounts_outside_the_bounds_and_writes_nothing`, `::test_bulk_payment_accepts_a_total_of_one_cent`, `::test_bulk_payment_rejects_a_total_that_is_not_positive` |
+| Description 1..500 characters | `tests/integration/test_schema_constraints.py::test_payment_accepts_descriptions_of_1_to_500_characters`, `::test_payment_rejects_an_empty_or_too_long_description` |
+| INV-10 payer ≠ payee | `tests/integration/test_schema_constraints.py::test_payment_rejects_a_firm_paying_itself` |
+| Idempotency key pattern `^[A-Za-z0-9_-]{1,64}$` | `tests/integration/test_schema_constraints.py::test_idempotency_key_accepts_the_designed_alphabet_up_to_64_characters`, `::test_idempotency_key_rejects_empty_too_long_and_foreign_characters` |
+| INV-4 ledger amount ≠ 0, signed entries, credit linked to payment | `tests/integration/test_schema_constraints.py::test_ledger_entry_accepts_signed_non_zero_amounts`, `::test_ledger_entry_rejects_a_zero_amount_and_writes_nothing`, `::test_ledger_entry_links_a_credit_to_its_payment` |
+| Foreign keys, no cascades | `tests/integration/test_schema_catalog.py::test_foreign_keys_are_exactly_the_designed_ones_and_never_cascade`, `::test_foreign_keys_are_single_column`; `tests/integration/test_schema_constraints.py::test_bulk_payment_rejects_an_unknown_payer_or_idempotency_key`, `::test_payment_rejects_unknown_references`, `::test_ledger_entry_rejects_unknown_references`, `::test_firm_referenced_by_a_payment_cannot_be_deleted` |
+| Uniqueness: firm uuid, bulk payment uuid, INV-8 idempotency key (PK + `UNIQUE` on bulk_payments) | `tests/integration/test_schema_catalog.py::test_primary_and_unique_keys_are_exactly_the_designed_ones`; `tests/integration/test_schema_constraints.py::test_firm_uuid_is_unique`, `::test_bulk_payment_uuid_is_unique`, `::test_idempotency_key_is_the_primary_key`, `::test_one_idempotency_key_links_to_at_most_one_bulk_payment` |
+| INV-8 key claim under concurrency (basis of AC-14b; key not consumed by a rollback, ADR 0003) | `tests/integration/test_idempotency_key_claim_concurrency.py::test_second_claim_of_a_key_waits_for_the_first_and_inserts_nothing_after_its_commit`, `::test_second_claim_of_a_key_wins_it_when_the_first_transaction_rolls_back` |
+| Indexes | `tests/integration/test_schema_catalog.py::test_secondary_indexes_exist_on_payments_and_ledger_lookup_columns` |
+| INV-6 append-only ledger (trigger, every role) | `tests/integration/test_schema_catalog.py::test_the_only_user_trigger_is_the_ledger_append_only_trigger`; `tests/integration/test_ledger_append_only_and_grants.py::test_owner_cannot_update_or_delete_a_ledger_entry_and_the_entry_is_unchanged`, `::test_app_cannot_change_or_remove_its_own_ledger_entries` |
+| Roles and grants (`app`: designed grants only, owns nothing, no DDL; `autotest_reader`: SELECT only; Q-8) | `tests/integration/test_ledger_append_only_and_grants.py::test_role_has_exactly_the_designed_table_privileges`, `::test_no_column_level_privileges_widen_the_table_grants`, `::test_service_and_reader_roles_are_plain_login_roles`, `::test_service_and_reader_roles_own_nothing_and_cannot_create_in_public`, `::test_app_is_denied_everything_outside_its_grants`, `::test_app_writes_a_balanced_transfer_with_only_its_grants` |
+| INV-3 a failed transaction leaves no partial writes | `tests/integration/test_ledger_append_only_and_grants.py::test_a_transaction_that_fails_half_way_leaves_no_partial_writes` |
+| Migrations: single head, clean-state upgrade, upgrade → downgrade → upgrade, idempotent upgrade, no URL fallback | `tests/integration/test_migrations.py::test_migration_history_is_linear_with_the_single_head_0001`, `::test_upgrade_downgrade_upgrade_round_trip_restores_the_full_schema`, `::test_upgrade_head_on_an_up_to_date_database_changes_nothing`, `::test_migrations_refuse_to_run_without_the_owner_url` |
+| `infrastructure/tables.py` mirrors migration 0001 | `tests/integration/test_table_definitions_mirror_migrations.py::test_tables_module_defines_exactly_the_designed_tables`, `::test_table_definition_matches_the_migrated_columns`, `::test_table_definition_matches_the_migrated_keys` |
+| Seed: sample firms of `docs/REQ.md` with opening = balance; re-runnable; identity advanced; no ledger rows | `tests/integration/test_seed.py::test_seed_creates_the_three_sample_firms_with_their_balances`, `::test_seed_is_re_runnable_and_never_overwrites_existing_firms`, `::test_seed_moves_the_identity_past_the_sample_ids`, `::test_seed_writes_no_payments_ledger_entries_or_idempotency_keys` |
+
+Out of scope for SETUP-1 (covered by their own items): business behaviour of the use case,
+amount parsing, HTTP contract (T-1 … T-8), reconciliation script (T-7), configuration (T-8).
+
+## T-1 — happy path and mandatory Idempotency-Key (AC-1, AC-3, AC-4, AC-6a)
+
+Unit tests run without a database (`tests/unit/`); the use case is tested with a fake unit of
+work at the port boundary. Integration and API tests run against the real PostgreSQL test
+database as the service account `app`; the API tests drive the app built by `build_app` through
+FastAPI's `TestClient`. Shared fixtures added to `tests/conftest.py`: `create_firms` (committed
+firms with random uuids, opening = balance) and `seeded_sample_firms` (clean schema +
+`scripts/seed_sample.sql`).
+
+| AC / requirement | Tests |
+|---|---|
+| **AC-1** sample request → 201, three payments, Pinecrest 36,748.75, Lopez 1,700.75, Nair 14,050.50, total 13,251.25 (FR-1, FR-6, FR-8, FR-11) | `tests/api/test_bulk_payments_happy_path.py::test_sample_request_from_the_task_is_accepted_with_the_expected_balances`; `tests/unit/test_transfer.py::test_plans_the_sample_request_with_the_balances_from_the_task`; `tests/unit/test_result_response.py::test_renders_the_sample_result_as_the_contract_example_with_status_201`; `tests/integration/test_sql_unit_of_work_happy_path.py::test_accepted_transfer_writes_payments_ledger_and_balances_in_one_transaction` |
+| **AC-3** $100.00 balance pays exactly $100.00 → 201, balance $0.00 (FR-7, FR-8) | `tests/api/test_bulk_payments_happy_path.py::test_payer_with_100_dollars_paying_exactly_100_dollars_ends_at_zero`; `tests/unit/test_transfer.py::test_payer_may_spend_its_whole_balance_and_ends_at_zero`; `tests/unit/test_make_bulk_payment.py::test_payer_with_exactly_the_total_is_debited_to_zero`; `tests/integration/test_sql_unit_of_work_happy_path.py::test_use_case_on_the_real_database_pays_exactly_the_balance` |
+| **AC-4** `"300"`, `"5800.5"`, `"1200.75"`, `"0.01"` → 30000, 580050, 120075, 1 cents (FR-2) | `tests/unit/test_money.py::test_parses_the_task_amounts_into_exact_cents`, `::test_parses_valid_amounts_with_zero_one_or_two_decimals`, `::test_accepts_the_smallest_amount_of_one_cent`, `::test_accepts_the_largest_amount_of_one_billion_dollars`, `::test_formats_cents_as_dollars_with_exactly_two_decimals`, `::test_formatting_a_parsed_amount_keeps_its_value`; `tests/api/test_bulk_payments_happy_path.py::test_amounts_from_the_task_are_stored_as_exact_cents_and_echoed_with_two_decimals`; `tests/unit/test_transfer.py::test_a_single_payment_of_one_cent_is_planned` |
+| **AC-6a** missing / empty / 65 characters / foreign characters `Idempotency-Key` → 400 naming the key, nothing written (FR-3, FR-12) | `tests/api/test_bulk_payments_happy_path.py::test_rejects_a_missing_or_malformed_idempotency_key_with_400_and_writes_nothing` (missing, empty, 65 chars, space, dot, slash, plus, colon, quote, non-ASCII), `::test_rejected_key_error_does_not_echo_the_key`; valid boundary keys: `::test_accepts_every_key_of_the_allowed_alphabet_up_to_64_characters` (uuid, 64 chars, 1 char, every allowed class) |
+| FR-6 several payments to one payee: separate payments, payee credited with their sum | `tests/unit/test_transfer.py::test_several_payments_to_the_same_payee_credit_their_sum_once_per_firm`; `tests/unit/test_make_bulk_payment.py::test_lock_covers_the_payer_and_each_distinct_payee_once`; AC-1 tests above |
+| FR-11 / contract `BulkPaymentResult` (exact keys, lowercase uuids, `AmountOut`, int64 ids, `created_at` ISO 8601 UTC, request order, server-computed total, `application/json`) | `tests/api/test_bulk_payments_happy_path.py::test_created_response_conforms_to_the_bulk_payment_result_schema`, `::test_payer_and_payee_uuids_are_accepted_in_upper_case_and_returned_in_lower_case`; `tests/unit/test_result_response.py::test_created_at_is_rendered_in_utc_whatever_the_input_time_zone`, `::test_small_amounts_and_large_ids_are_rendered_exactly`, `::test_descriptions_are_returned_as_stored` |
+| Contract `400` error body (`invalid_request`, fixed message, `details[].field = Idempotency-Key`, no echo of input) | `tests/api/test_bulk_payments_happy_path.py::test_rejects_a_missing_or_malformed_idempotency_key_with_400_and_writes_nothing`, `::test_rejected_key_error_does_not_echo_the_key` |
+| Use case transaction script: enter → claim → lock → set balances → add → save outcome → commit → exit; one unit of work per call (architecture 4, 6) | `tests/unit/test_make_bulk_payment.py::test_accepted_payment_runs_claim_lock_write_save_and_commit_in_this_order`, `::test_each_execution_uses_a_new_unit_of_work` |
+| `request_hash`: SHA-256 hex, canonical (key excluded, equal for equal parsed requests, sensitive to payer / amount / payee / description / order / count, no field-boundary collisions) (FR-12) | `tests/unit/test_make_bulk_payment.py::test_request_hash_is_a_sha256_hex_digest`, `::test_request_hash_is_the_same_for_equal_requests_built_separately`, `::test_request_hash_ignores_the_idempotency_key`, `::test_request_hash_changes_when_any_part_of_the_request_changes`, `::test_request_hash_does_not_confuse_field_boundaries` |
+| INV-8 key claim: `True` once, then `False`; hash stored, outcome NULL until saved; outcome stored and read back equal (ADR 0003) | `tests/integration/test_sql_unit_of_work_happy_path.py::test_claim_returns_true_for_a_new_key_and_false_once_it_is_taken`, `::test_a_claimed_key_has_its_hash_and_no_outcome_until_one_is_saved`, `::test_saved_outcome_is_read_back_as_an_equal_result_with_its_request_hash`; API: outcome stored in the AC-1 test |
+| INV-9 / db-concurrency rule 2: firms resolved and locked `FOR UPDATE` in one statement, id order, unknown uuids absent | `tests/integration/test_sql_unit_of_work_happy_path.py::test_lock_by_uuids_returns_existing_firms_in_id_order_and_skips_unknown_ones`, `::test_lock_by_uuids_holds_row_locks_until_the_transaction_ends`; `tests/unit/test_transfer.py::test_new_balances_are_sorted_by_firm_id_whatever_the_request_order` |
+| INV-4 ledger: one bulk payment, debit `-total` (no payment), one credit per payment linked to it, entries sum to zero; FR-10 creation time | `tests/integration/test_sql_unit_of_work_happy_path.py::test_accepted_transfer_writes_payments_ledger_and_balances_in_one_transaction`, `::test_result_created_at_is_the_stored_creation_time_of_the_bulk_payment`; API AC-1 / AC-3 tests |
+| INV-5 / NFR-4 `balance = opening + Σ entries` for every involved firm; debit = Σ credits | `tests/integration/test_sql_unit_of_work_happy_path.py::test_accepted_transfer_writes_payments_ledger_and_balances_in_one_transaction`, `::test_use_case_on_the_real_database_pays_exactly_the_balance`; `tests/api/test_bulk_payments_happy_path.py` AC-1 and AC-3 tests; `tests/unit/test_transfer.py::test_an_accepted_plan_conserves_money` |
+| INV-3 / NFR-3 one transaction, all or nothing (no commit, exception, invisible before commit) | `tests/integration/test_sql_unit_of_work_happy_path.py::test_leaving_the_unit_of_work_without_commit_persists_nothing`, `::test_an_exception_inside_the_unit_of_work_rolls_back_and_propagates`, `::test_uncommitted_writes_are_invisible_to_other_connections`, `::test_set_balances_changes_exactly_the_listed_firms`; `tests/unit/test_make_bulk_payment.py::test_failure_while_writing_propagates_and_nothing_is_committed` |
+| INV-2 / NFR-5 positive bounds (1 cent, $1,000,000,000.00, payee exactly at `MAX_BALANCE_CENTS`), documented limits | `tests/unit/test_money.py::test_accepts_the_smallest_amount_of_one_cent`, `::test_accepts_the_largest_amount_of_one_billion_dollars`, `::test_service_limits_have_the_documented_values`; `tests/unit/test_transfer.py::test_a_payee_may_reach_exactly_the_balance_limit` |
+| Immutability of value objects / plans | `tests/unit/test_money.py::test_money_is_immutable`; `tests/unit/test_transfer.py::test_a_plan_is_immutable`, `::test_planning_does_not_change_the_firms_it_was_given` |
+
+Out of scope for T-1 (own items): denials and their 422 bodies (T-2, T-4), the amount rejection
+matrix and body validation (T-3), replay and 409 (T-5), concurrency (T-6), reconciliation script
+(T-7), configuration and health (T-8).
+
+## T-2 — insufficient funds: deny the whole request with 422, no partial writes (AC-2, AC-9)
+
+Unit tests run without a database; the use case is tested with a recording fake unit of work at
+the port boundary. Integration and API tests run against the real PostgreSQL test database as the
+service account `app` (API through `build_app` + `TestClient`). The "unknown payee" part of AC-9
+belongs to T-4, the "invalid last payment -> 400" part to T-3; replay of a stored denial and 409
+belong to T-5.
+
+| AC / requirement | Tests |
+|---|---|
+| **AC-2** $100.00 balance, payments totalling $100.01 -> 422 `insufficient_funds`, exact contract body (no `details`), no payment / bulk payment / ledger entry, no balance change for payer and payees (FR-7, FR-11) | `tests/api/test_bulk_payments_insufficient_funds.py::test_payer_without_enough_funds_gets_422_and_nothing_changes` (one payment of 100.01; each fits but the sum is one cent too much; three payments to one payee; balance one cent short; zero balance pays one cent; two largest payments one cent short); `tests/integration/test_sql_unit_of_work_insufficient_funds.py::test_use_case_denies_100_dollars_and_1_cent_and_stores_only_the_denial`; `tests/unit/test_make_bulk_payment_denial.py::test_denied_request_claims_locks_saves_the_denial_and_commits_without_writing`, `::test_payer_one_cent_short_is_denied_and_nothing_is_written`, `::test_several_payments_to_one_payee_exceeding_the_balance_are_denied` |
+| FR-7 funds check in the domain: balance < server-computed total -> `InsufficientFunds(balance, total)`; equal is accepted (T-1) | `tests/unit/test_transfer_insufficient_funds.py::test_denies_a_payer_with_100_dollars_paying_100_dollars_and_1_cent`, `::test_denies_when_only_the_sum_of_several_payments_exceeds_the_balance`, `::test_denies_when_payments_to_the_same_payee_together_exceed_the_balance`, `::test_denies_a_payer_with_a_zero_balance_paying_one_cent`, `::test_denies_the_largest_request_when_the_balance_is_one_cent_short`, `::test_a_denied_plan_leaves_the_given_firms_unchanged`; equality: T-1 `tests/unit/test_transfer.py::test_payer_may_spend_its_whole_balance_and_ends_at_zero` |
+| Check order (architecture 3): funds (3) before the payee balance limit (4) | `tests/unit/test_transfer_insufficient_funds.py::test_insufficient_funds_is_reported_before_a_payee_balance_limit_breach` |
+| `denial_for`: `InsufficientFunds` -> `Denial("insufficient_funds", fixed message)`; message independent of amounts; `TypeError` for a non-denial error | `tests/unit/test_make_bulk_payment_denial.py::test_maps_insufficient_funds_to_its_code_and_fixed_message`, `::test_denial_message_does_not_depend_on_the_amounts_of_the_request`, `::test_insufficient_funds_message_is_the_one_of_the_contract`, `::test_refuses_to_map_an_error_that_is_not_a_business_denial` (InvalidAmount, base DomainError) |
+| Contract 422 `Error` body: `denial_response` -> 422, `application/json`, exactly `code` + `message`, no `details`, no `Retry-After`; every denial code schema-valid | `tests/unit/test_denial_response.py::test_renders_insufficient_funds_as_422_with_the_contract_body`, `::test_renders_the_message_of_the_denial_unchanged`, `::test_every_denial_code_renders_a_valid_contract_error_without_details`, `::test_denial_response_sets_no_retry_after_header`; API: `tests/api/test_bulk_payments_insufficient_funds.py::test_422_body_conforms_to_the_error_schema_without_details`, `::test_422_body_does_not_reveal_the_balance_or_the_total` (INV-12) |
+| FR-12 / architecture 6 step 5: the denial is stored under the key in the same transaction (JSON with `code` and `message`; read back as an equal `Denial`; only its own key) | `tests/integration/test_sql_unit_of_work_insufficient_funds.py::test_save_outcome_stores_a_denial_as_json_with_its_code_and_message`, `::test_a_saved_denial_is_read_back_as_an_equal_denial`, `::test_saving_a_denial_changes_only_its_own_key`, `::test_use_case_denies_100_dollars_and_1_cent_and_stores_only_the_denial`; API: stored outcome checked in `test_payer_without_enough_funds_gets_422_and_nothing_changes` |
+| **AC-9 (a)** an insufficient-funds denial of a multi-payment request leaves nothing from the request; **INV-7** | `tests/api/test_bulk_payments_insufficient_funds.py::test_payer_without_enough_funds_gets_422_and_nothing_changes` (multi-payment cases), `::test_after_a_denial_the_payer_can_still_pay_exactly_its_balance`; `tests/integration/test_sql_unit_of_work_insufficient_funds.py::test_use_case_denies_100_dollars_and_1_cent_and_stores_only_the_denial`, `::test_use_case_denial_releases_the_payer_for_an_affordable_request` |
+| **AC-9 (b) / INV-3 / NFR-3** a failure injected after partial writes inside `SqlUnitOfWork` rolls back everything (payments, ledger, balances) and the key is not consumed | `tests/integration/test_failed_bulk_payment_leaves_no_partial_writes.py::test_failure_after_payments_and_ledger_were_inserted_rolls_back_everything`, `::test_failure_after_the_accepted_outcome_was_saved_rolls_back_everything`, `::test_failure_after_a_denial_was_saved_leaves_the_key_free`, `::test_database_error_on_the_last_write_rolls_back_payments_ledger_and_key` |
+| **INV-1 / INV-9 / db-concurrency** the funds decision is made on the locked balance: parallel requests from one payer never overspend; denied ones write nothing; money conserved, firms reconcile (INV-5) | `tests/integration/test_sql_unit_of_work_insufficient_funds.py::test_concurrent_requests_never_spend_more_than_the_payer_balance` (5 parallel $30.00 from $100.00 -> 3 accepted, 2 denied; timeout 60 s, `future.result(timeout=30)`) |
+
+Out of scope for T-2 (own items): unknown firm, self-payment, balance limit denials and their
+precedence over insufficient funds (T-4); request validation and 400 bodies (T-3); replay of a
+stored denial and 409 (T-5); opposite-direction deadlock and timeouts (T-6); reconciliation script
+(T-7).
+
+## T-3 — request validation and central error mapping (AC-5, AC-6, AC-15)
+
+Unit tests run without a database (`tests/unit/`): `parse_amount`, `parse_command` and
+`validation_details` (the latter on real Pydantic errors of the contract model). API tests drive
+the app built by `build_app` (or `build_http_app` around a unit-of-work double at the port
+boundary for AC-15) through FastAPI's `TestClient` with `raise_server_exceptions=False`, against
+the real PostgreSQL test database as the service account `app`. Every API rejection checks the
+exact contract `Error` body, that no row is written, that the `Idempotency-Key` is not stored, and
+that a retry with the same key and the valid body gets 201.
+
+Field paths pinned by the tests (contract `ErrorDetail.field`): `body` (invalid JSON, non-object
+root, body over 1 MiB), `Content-Type`, `payer_firm_uuid`, `payments`, `payments[i]`,
+`payments[i].amount|payee_firm_uuid|description`, unknown fields by their own path (`memo`,
+`payments[1].memo`). Several offending inputs are all reported, in body order. Invalid amount
+strings carry the contract issue text "must be a string of dollars with at most two decimals,
+greater than zero".
+
+Content type (owner decision 2026-12-04): media type `application/json` compared
+case-insensitively; the only allowed parameter is `charset=utf-8` (case-insensitive); any other
+media type, charset or parameter, or a missing header -> 400 naming `Content-Type`.
+
+| AC / requirement | Tests |
+|---|---|
+| **AC-5** amount `"0"`, `"0.00"`, `"-1"`, `"+1"`, `"1e3"`, `" 1"`, `"1.234"`, `"1."`, `".5"`, `"01"`, `"١٢"` -> 400 naming the field, nothing changes (FR-2, FR-3, FR-11) | `tests/api/test_bulk_payments_validation.py::test_invalid_amount_string_in_the_last_payment_gets_400_and_nothing_changes` (all eleven + `1000000000.01`); `tests/unit/test_parse_command.py::test_rejects_an_invalid_amount_string_naming_the_payment_with_the_contract_issue`; `tests/unit/test_money_rejections.py::test_rejects_every_string_amount_listed_in_ac5` |
+| **AC-5** amount `12`, `true`, `null`, missing (plus float, `false`, array, > 13 characters) -> 400 naming the field | `tests/api/test_bulk_payments_validation.py::test_amount_that_is_not_a_short_string_gets_400_and_nothing_changes`; `tests/unit/test_parse_command.py::test_rejects_missing_null_wrong_typed_unknown_and_out_of_limit_fields` (amount cases) |
+| Amount format edge cases (money-ledger pack): empty, signs, exponents, whitespace incl. trailing newline, separators, hex, `NaN`, `Infinity`, full-width / Devanagari / Arabic-Indic / superscript digits; reason never echoes the input | `tests/unit/test_money_rejections.py::test_rejects_amounts_that_break_the_documented_format` |
+| Amount bounds (NFR-5, INV-11): > $1,000,000,000.00 rejected (incl. 4401 digits, no `ValueError`); 0.01 and exactly 1000000000.00 accepted | `tests/unit/test_money_rejections.py::test_rejects_amounts_above_one_billion_dollars`, `::test_accepts_the_amounts_next_to_the_rejected_bounds`; `tests/api/test_bulk_payments_validation.py::test_largest_amount_and_longest_description_are_accepted_and_stored_as_sent` |
+| **AC-6** body not JSON / not an object -> 400 `body` | `tests/api/test_bulk_payments_validation.py::test_invalid_request_gets_400_naming_the_field_and_nothing_changes` (malformed JSON, empty body, array / null / string root); `tests/unit/test_parse_command.py::test_rejects_a_body_that_is_not_json`, `::test_rejects_a_json_root_that_is_not_an_object` |
+| **AC-6** missing / `null` / wrong-typed / unknown field at the root and in payments (incl. client-sent `total`, `currency`, null item) | `tests/api/test_bulk_payments_validation.py::test_invalid_request_gets_400_naming_the_field_and_nothing_changes`; `tests/unit/test_parse_command.py::test_rejects_missing_null_wrong_typed_unknown_and_out_of_limit_fields` |
+| **AC-6** malformed UUID (payer and payee: empty, no hyphens, braces, urn, wrong length, non-hex, whitespace, trailing newline) | `tests/unit/test_parse_command.py::test_rejects_a_malformed_payer_uuid`, `::test_rejects_a_malformed_payee_uuid`; API: `test_invalid_request_gets_400_naming_the_field_and_nothing_changes` (bad payer uuid, no hyphens, braces) |
+| **AC-6 / NFR-5** limits: 0 and 1001 payments rejected, 1000 accepted; description empty, 501 characters (also multi-byte), whitespace only (incl. Unicode spaces) rejected, 500 accepted (multi-byte, stored as sent); body 1 MiB + 1 byte rejected before parsing, exactly 1 MiB accepted | `tests/api/test_bulk_payments_validation.py::test_invalid_request_gets_400_naming_the_field_and_nothing_changes`, `::test_one_thousand_payments_are_accepted`, `::test_largest_amount_and_longest_description_are_accepted_and_stored_as_sent`, `::test_body_of_exactly_one_mebibyte_is_accepted`; `tests/unit/test_parse_command.py::test_rejects_missing_null_wrong_typed_unknown_and_out_of_limit_fields`, `::test_rejects_a_description_that_is_only_whitespace`, `::test_rejects_a_body_one_byte_over_one_mebibyte_before_parsing_it`, `::test_rejects_an_oversized_body_that_is_not_even_json_as_too_large`, `::test_accepts_the_limits_of_amount_description_and_payment_count`, `::test_accepts_a_500_character_description_of_multi_byte_characters`, `::test_accepts_a_body_of_exactly_one_mebibyte` |
+| **AC-6** content type (owner decision 2026-12-04): missing, other media types, other charset, other parameters -> 400 `Content-Type`; `application/json` in any case, optionally `charset=utf-8` in any case, accepted | `tests/api/test_bulk_payments_validation.py::test_wrong_content_type_gets_400_naming_the_header_and_nothing_changes`, `::test_json_media_type_in_any_case_with_utf8_charset_is_accepted`; `tests/unit/test_parse_command.py::test_rejects_any_other_content_type_naming_the_header`, `::test_accepts_the_json_media_type_in_any_case_with_an_optional_utf8_charset`, `::test_content_type_issue_does_not_echo_the_received_value` |
+| **AC-9 (c)** a request whose last payment is invalid records nothing | `tests/api/test_bulk_payments_validation.py::test_invalid_amount_string_in_the_last_payment_gets_400_and_nothing_changes` |
+| 400 never consumes the key (contract; ADR 0003): no `idempotency_keys` row, the same key then gets 201 | every 400 test in `tests/api/test_bulk_payments_validation.py` (`key_rows == 0` and retry) |
+| Contract 400 body: exactly `error.code = invalid_request`, fixed message, `details[{field, issue}]`, `application/json`, schema-valid; all offending fields listed in body order | `tests/api/test_bulk_payments_validation.py` (`assert_invalid_request` in every rejection), `::test_several_invalid_fields_are_all_named_in_body_order`; `tests/unit/test_parse_command.py::test_reports_every_invalid_amount_in_payment_order`, `::test_reports_an_invalid_amount_and_a_blank_description_in_payment_order`, `::test_validation_details_render_pydantic_locations_as_contract_paths` |
+| Valid body -> exact command (cents, uuids, descriptions as sent, request order) | `tests/unit/test_parse_command.py::test_builds_the_command_with_exact_cents_uuids_and_descriptions_in_request_order` |
+| **AC-15 / INV-12** issues never echo input values or library messages | `tests/api/test_bulk_payments_validation.py::test_400_body_never_echoes_rejected_values`, `::test_amount_400_does_not_echo_the_amount`; `tests/unit/test_parse_command.py::test_no_issue_echoes_the_rejected_values`, `::test_amount_issue_does_not_echo_the_rejected_amount`, `::test_validation_details_never_echo_the_input_or_the_library_message`; `tests/unit/test_money_rejections.py` (reason has no digits) |
+| **AC-15 / INV-12** forced internal error and forced driver error -> 500, exactly `{"error": {"code": "internal_error", "message": "Internal server error."}}`, `application/json`, no traceback / exception text / SQL / driver message in body or headers; exception logged on the server | `tests/api/test_internal_errors.py::test_unexpected_failure_gets_500_with_the_fixed_body_and_no_internals` (internal error, driver error), `::test_unexpected_failure_is_logged_on_the_server_with_its_exception` |
+| **AC-15 / INV-3** real database error (`CHECK` violation after partial writes) -> fixed 500, nothing committed, key not consumed (retry with the same key gets 201) | `tests/api/test_internal_errors.py::test_real_database_error_gets_500_without_sql_and_leaves_no_writes_and_the_key_free` |
+| **AC-6 / AC-15** description containing NUL (U+0000; PostgreSQL text cannot store it) -> 400 `payments[i].description`, not a 500 from the database; nothing changes; key not consumed (retry gets 201); issue is a fixed text that does not echo the input | `tests/api/test_bulk_payments_validation.py::test_description_containing_nul_gets_400_and_nothing_changes` (start of first, middle of second, end of last description); `tests/unit/test_parse_command.py::test_rejects_a_description_containing_a_nul_character` (start, middle, end, only NUL, 500th character), `::test_rejects_a_nul_character_in_the_description_of_the_second_payment`, `::test_nul_description_issue_is_a_fixed_text_that_does_not_echo_the_input` |
+| Validation before the transaction (architecture 6): an invalid request gets 400 even when storage is broken | `tests/api/test_internal_errors.py::test_400_still_wins_over_storage_failure_because_validation_runs_first` |
+
+Out of scope for T-3 (own items): unknown firm, self-payment, balance limit (T-4); replay and 409
+(T-5); 503 `service_busy` on timeouts (T-6); reconciliation (T-7); configuration and health (T-8).
+
+## T-4 — business denials: unknown payer or payee, self-payment, payee balance limit (AC-7, AC-8, AC-13, AC-9)
+
+Unit tests run without a database: `plan_transfer` on firm snapshots, and the use case with a
+recording fake unit of work at the port boundary (`lock_by_uuids` returns only existing firms).
+Integration and API tests run against the real PostgreSQL test database as the service account
+`app` (API through `build_app` + `TestClient`). A payee near the limit is seeded at
+`MAX_BALANCE_CENTS - 500` ($5.00 below the limit; the `firms` `CHECK` allows up to the limit).
+
+Pinned decisions: check order unknown firm -> self-payment -> insufficient funds -> balance limit
+(architecture 3); `UnknownFirm.uuids` = every missing uuid (payer and payees), sorted,
+deduplicated; balance limit = payee balance + sum of all its credits in the request
+> `MAX_BALANCE_CENTS` (exactly the limit is accepted); with several over-limit payees the first one
+in request order is reported (unit only); `denial_for` maps each of the four errors to
+`Denial(code, DENIAL_MESSAGES[code])` and raises `TypeError` for anything else; the denial path is
+claim -> lock -> `save_outcome(key, Denial)` -> commit, with no `set_balances` / `add`.
+
+| AC / requirement | Tests |
+|---|---|
+| **AC-7** unknown payer -> 422 `unknown_firm`, exact contract body, nothing changes (FR-4, INV-7) | `tests/api/test_bulk_payments_business_denials.py::test_unknown_payer_gets_422_unknown_firm_and_nothing_changes`; `tests/integration/test_sql_unit_of_work_business_denials.py::test_unknown_payer_is_denied_and_only_the_key_is_stored`; `tests/unit/test_make_bulk_payment_business_denials.py::test_denied_request_claims_locks_saves_the_denial_and_commits_without_writing[AC-7 unknown payer]`; `tests/unit/test_transfer_business_denials.py::test_denies_a_payer_that_does_not_exist` |
+| **AC-7** unknown payee (only payee; payer and payee both unknown) -> 422 `unknown_firm`, nothing changes | `tests/api/test_bulk_payments_business_denials.py::test_unknown_payee_gets_422_unknown_firm_and_nothing_changes`, `::test_unknown_payer_and_unknown_payee_get_422_unknown_firm`; `tests/integration/test_sql_unit_of_work_business_denials.py::test_unknown_payee_is_denied_and_only_the_key_is_stored`; `tests/unit/test_make_bulk_payment_business_denials.py::test_denied_request_claims_locks_saves_the_denial_and_commits_without_writing[AC-7 unknown payee]`; `tests/unit/test_transfer_business_denials.py::test_denies_a_payee_that_does_not_exist` |
+| `UnknownFirm.uuids`: every missing firm (payer and payees), sorted, without duplicates; known firms never listed | `tests/unit/test_transfer_business_denials.py::test_lists_every_unknown_firm_sorted_and_without_duplicates`, `::test_lists_only_the_unknown_payees_when_the_payer_exists` |
+| **AC-9 (d)** a request whose last payee does not exist records no payment and changes no balance (FR-8, NFR-3) | `tests/api/test_bulk_payments_business_denials.py::test_request_whose_last_payee_does_not_exist_records_nothing`; `tests/integration/test_sql_unit_of_work_business_denials.py::test_request_whose_last_payee_does_not_exist_records_nothing`; `tests/unit/test_make_bulk_payment_business_denials.py::test_denied_request_claims_locks_saves_the_denial_and_commits_without_writing[AC-9 last payee unknown]`; `tests/unit/test_transfer_business_denials.py::test_denies_a_request_whose_last_payee_does_not_exist` |
+| **AC-8** a payee equal to the payer (only payment, in the middle, payer uuid in upper case) -> 422 `self_payment`, the whole request rejected, nothing changes (FR-5, Q-3, INV-10) | `tests/api/test_bulk_payments_business_denials.py::test_payment_to_the_payer_itself_gets_422_self_payment_and_nothing_changes` (4 cases); `tests/integration/test_sql_unit_of_work_business_denials.py::test_self_payment_is_denied_and_only_the_key_is_stored`; `tests/unit/test_make_bulk_payment_business_denials.py::test_denied_request_claims_locks_saves_the_denial_and_commits_without_writing[AC-8 self-payment]`, `[AC-8 self-payment among others]`; `tests/unit/test_transfer_business_denials.py::test_denies_a_payer_paying_itself`, `::test_denies_the_whole_request_when_one_of_several_payments_goes_to_the_payer`, `::test_payer_with_the_limit_balance_paying_itself_is_a_self_payment` |
+| **AC-13** payee near the limit pushed over (one cent over, two credits to one payee summing over, largest payment) -> 422 `balance_limit_exceeded`, nothing changes (NFR-5, FR-9, INV-2) | `tests/api/test_bulk_payments_business_denials.py::test_payee_pushed_over_the_balance_limit_gets_422_and_nothing_changes` (3 cases); `tests/integration/test_sql_unit_of_work_business_denials.py::test_payee_pushed_one_cent_over_the_limit_is_denied_and_only_the_key_is_stored`, `::test_several_credits_summing_over_the_limit_are_denied`; `tests/unit/test_make_bulk_payment_business_denials.py::test_denied_request_claims_locks_saves_the_denial_and_commits_without_writing[AC-13 one cent over the limit]`, `[AC-13 two credits sum over the limit]`; `tests/unit/test_transfer_business_denials.py::test_denies_a_payment_that_pushes_the_payee_one_cent_over_the_limit`, `::test_denies_one_cent_to_a_payee_already_at_the_limit`, `::test_sums_several_credits_to_one_payee_against_the_limit`, `::test_the_limit_uses_the_payees_current_balance_not_only_the_credit` |
+| **AC-13 boundary** a payee brought exactly to `MAX_BALANCE_CENTS` (one or several credits) is accepted | `tests/api/test_bulk_payments_business_denials.py::test_payee_brought_exactly_to_the_balance_limit_gets_201`; `tests/integration/test_sql_unit_of_work_business_denials.py::test_payee_may_reach_exactly_the_limit_on_the_database`; `tests/unit/test_transfer_business_denials.py::test_accepts_a_payment_that_brings_the_payee_exactly_to_the_limit`, `::test_accepts_several_credits_that_sum_exactly_to_the_limit`; `tests/unit/test_make_bulk_payment_business_denials.py::test_a_request_that_brings_a_payee_exactly_to_the_limit_is_written` |
+| Several over-limit payees: the first in request order is reported (not by id or uuid) | `tests/unit/test_transfer_business_denials.py::test_reports_the_first_over_limit_payee_in_request_order`, `::test_reports_the_first_over_limit_payee_in_request_order_when_paid_in_reverse` |
+| Check order (architecture 3), cross cases: unknown payee + overspend -> `unknown_firm`; unknown payer that is also a payee -> `unknown_firm`; unknown payee + self-payment -> `unknown_firm`; unknown payee + over-limit -> `unknown_firm`; self-payment + insufficient funds -> `self_payment`; self-payment + over-limit -> `self_payment`; insufficient funds + over-limit -> `insufficient_funds` | `tests/unit/test_transfer_business_denials.py::test_unknown_firm_wins_over_insufficient_funds`, `::test_unknown_payer_that_is_also_a_payee_is_an_unknown_firm_not_a_self_payment`, `::test_unknown_payee_wins_over_a_self_payment_of_a_known_payer`, `::test_unknown_payee_wins_over_a_balance_limit_breach`, `::test_self_payment_wins_over_insufficient_funds`, `::test_self_payment_wins_over_a_balance_limit_breach`, `::test_insufficient_funds_wins_over_a_balance_limit_breach`; use case: `tests/unit/test_make_bulk_payment_business_denials.py::test_denied_request_claims_locks_saves_the_denial_and_commits_without_writing` (cross-case params); DB: `tests/integration/test_sql_unit_of_work_business_denials.py::test_unknown_payee_wins_over_insufficient_funds_on_the_database`, `::test_self_payment_wins_over_insufficient_funds_on_the_database`, `::test_insufficient_funds_wins_over_the_balance_limit_on_the_database`; API: `tests/api/test_bulk_payments_business_denials.py::test_unknown_payee_wins_over_insufficient_funds`, `::test_unknown_payer_paying_its_own_uuid_gets_unknown_firm`, `::test_self_payment_wins_over_a_balance_limit_breach`, `::test_insufficient_funds_wins_over_the_balance_limit`, `::test_payment_to_the_payer_itself_gets_422_self_payment_and_nothing_changes[self-payment the payer cannot afford]` |
+| `denial_for` maps each of the four errors to `Denial(code, fixed message)`; exactly four codes with their fixed messages; `TypeError` for `InvalidAmount`, base `DomainError` and any other subclass | `tests/unit/test_make_bulk_payment_business_denials.py::test_maps_each_business_denial_to_its_code_and_fixed_message`, `::test_each_denial_code_has_its_fixed_client_message`, `::test_there_are_exactly_the_four_denial_codes_of_the_contract`, `::test_still_refuses_to_map_an_error_that_is_not_a_business_denial` |
+| **INV-7** denial path: claim -> lock (unknown uuids included) -> save the `Denial` -> commit; no `set_balances`, no `add`; on the DB only the key is committed with the request hash and the denial; balances, bulk payments, payments, ledger unchanged; firms reconcile; firms usable afterwards | `tests/unit/test_make_bulk_payment_business_denials.py::test_denied_request_claims_locks_saves_the_denial_and_commits_without_writing` (12 cases); every test in `tests/integration/test_sql_unit_of_work_business_denials.py` (`assert_denied_and_nothing_written`), `::test_after_a_denial_the_firms_still_pay_and_receive_normally`; every 422 test in `tests/api/test_bulk_payments_business_denials.py` (`assert_denied_and_nothing_changed`: all table counts incl. `firms`, only `idempotency_keys` + 1) |
+| Purity: a denied plan leaves the given firm snapshots unchanged | `tests/unit/test_transfer_business_denials.py::test_a_denied_plan_leaves_the_given_firms_unchanged` (unknown payee, self-payment, over the limit) |
+| Contract 422 `Error` for `unknown_firm`, `self_payment`, `balance_limit_exceeded`: exactly `code` + `message`, no `details`, no `Retry-After`, schema-valid, `application/json` | `tests/api/test_bulk_payments_business_denials.py::test_422_body_of_each_new_denial_conforms_to_the_error_schema_without_details`; exact bodies in every 422 test of that module |
+| **INV-12 / FR-11** denials never reveal uuids, balances, amounts or descriptions (body and headers; messages never name the firms) | `tests/api/test_bulk_payments_business_denials.py::test_denials_never_reveal_uuids_balances_or_amounts`; `tests/unit/test_make_bulk_payment_business_denials.py::test_denial_messages_never_name_the_firms_involved` |
+| **INV-2 / INV-9 / db-concurrency** the limit is checked on the locked payee balance: five parallel $3.00 credits to a payee $10.00 below the limit -> exactly 3 accepted, 2 `balance_limit_exceeded`; payee at MAX - $1.00; only accepted requests wrote rows; firms reconcile; money conserved | `tests/integration/test_sql_unit_of_work_business_denials.py::test_concurrent_credits_never_push_a_payee_over_the_limit` (timeout 60 s, `future.result(timeout=30)`) |
+
+Out of scope for T-4 (own items): replay of a stored denial and 409 (T-5); opposite-direction
+deadlock and timeouts (T-6); reconciliation script (T-7).
+# Security model — Firm Payments
+
+Status: accepted by owner, 2026-12-04
+
+Sources: [`PRD.md`](PRD.md), [`architecture.md`](architecture.md),
+[`../api/openapi.yaml`](../api/openapi.yaml), rule packs `http-api`, `db-concurrency`,
+`money-ledger`.
+
+## 1. Assets
+
+- Firm balances (money) and the payment history.
+- The ledger as the audit trail of every balance change.
+- Availability of the payment endpoint for all firms.
+
+## 2. Trust boundaries
+
+```
+client ──HTTP──▶ [load balancer] ──▶ app instance (×N) ──SQL──▶ PostgreSQL
+ untrusted         trusted infra        trusted code             source of truth
+```
+
+| Boundary | What crosses it | Treated as |
+|---|---|---|
+| Client → app | HTTP headers and JSON body | **Untrusted.** Every field validated before any database work. No authentication (A-1). |
+| App → database | Parameterised SQL | Trusted channel; correctness enforced again by constraints and locks in the database. |
+| Operator → database | Migrations, seed, reconciliation | Trusted; uses the owner account, not the service account. |
+| Environment → app | `DATABASE_URL` and settings | Trusted; required values have no defaults. |
+
+## 3. Inputs and their checks
+
+| Input | Check (where) |
+|---|---|
+| Body size | ≤ 1 MiB before parsing (interface) → 400. |
+| Content type | `application/json` only → else 400. |
+| JSON structure | Pydantic strict, `extra="forbid"` (interface) → 400 on syntax, missing, `null`, wrong type, unknown field. |
+| `payer_firm_uuid`, `payee_firm_uuid` | UUID string format (interface); existence under lock (domain) → 422 `unknown_firm`. |
+| `amount` | JSON string only; `parse_amount` regex `^(0\|[1-9][0-9]*)(\.[0-9]{1,2})?$` with ASCII digits, integer conversion, 1 ≤ cents ≤ 1e11 (domain) → 400. |
+| `payments` | 1–1000 items (interface) → 400. |
+| `description` | 1–500 characters, not only whitespace (interface); stored via bound parameter, returned as JSON string → no injection. |
+| `Idempotency-Key` | Required, `^[A-Za-z0-9_-]{1,64}$` (interface; CHECK in DB) → 400. |
+
+## 4. Invariants
+
+| ID | Invariant | Enforced by (code) | Enforced by (database) | Verified by (test) |
+|---|---|---|---|---|
+| INV-1 | No balance is ever negative. | `plan_transfer` checks funds on rows locked `FOR UPDATE` | `CHECK (balance_cents BETWEEN 0 AND …)` | unit: insufficient funds; integration: CHECK rejects; concurrency: AC-10 |
+| INV-2 | No balance exceeds `MAX_BALANCE_CENTS`; no arithmetic overflow. | `plan_transfer` limit check; bounded amounts and count | `CHECK` on `balance_cents`; `BIGINT` | unit: AC-13 bounds; integration: CHECK rejects |
+| INV-3 | A request is all or nothing. | One `SqlUnitOfWork` transaction; any exception rolls back | Transaction atomicity | integration: failure injected after partial writes leaves nothing (AC-9) |
+| INV-4 | Every balance change has ledger entries in the same transaction; entries of a bulk payment sum to zero. | `TransferRepository.add` writes debit + credits in the UoW | `amount_cents <> 0`; FKs to `bulk_payments` | integration: per-transaction sum = 0; reconciliation (AC-12) |
+| INV-5 | `balance = opening_balance + Σ entries` for every firm; total of balances is conserved. | Balance update and ledger insert from the same `TransferPlan` | — | reconciliation test and `make reconcile` after every concurrent and load run (AC-12, AC-17) |
+| INV-6 | Ledger rows are never updated or deleted. | No code path updates them | Trigger rejecting UPDATE/DELETE; service account has only `SELECT, INSERT` | integration: UPDATE and DELETE fail |
+| INV-7 | A denied request writes no payment, ledger entry or balance change. | Use case writes only after `plan_transfer` succeeds | — | integration + API: AC-2, AC-7, AC-8, AC-13 |
+| INV-8 | Money for one idempotency key moves at most once. | Claim key first in the transaction; replay stored outcome | `PRIMARY KEY (key)` on `idempotency_keys`; `UNIQUE (idempotency_key)` on `bulk_payments` | integration: concurrent same-key requests (AC-14b); API: AC-14, AC-14a |
+| INV-9 | Concurrent requests never overspend and never deadlock. | Lock firms in one statement `ORDER BY id FOR UPDATE`; decision on locked state only | Row locks; `lock_timeout`, `statement_timeout` | concurrency tests with timeouts: AC-10, AC-11 |
+| INV-10 | No self-payment. | `plan_transfer` → `self_payment` | `CHECK (payer_firm_id <> payee_firm_id)` | unit + API: AC-8 |
+| INV-11 | Amounts are positive and bounded. | `parse_amount` | `CHECK (amount_cents BETWEEN 1 AND 100000000000)`, `total_cents > 0` | unit: AC-4, AC-5 edge cases |
+| INV-12 | Responses never contain stack traces, exception text, SQL or driver messages. | Central exception handler with fixed messages | — | API: AC-15 (forced internal error, forced DB error) |
+| INV-13 | SQL never built from input by string formatting. | SQLAlchemy Core statements with bound parameters only | — | ruff `S608`; code review |
+| INV-14 | Required configuration has no fallback; no hardcoded credentials outside `scripts/local-dev.env`. | `config.py` raises on missing `DATABASE_URL` | — | unit: AC-16; `insecure-defaults` audit |
+| INV-15 | No request can hold resources indefinitely. | Body size limit; pool timeout | `lock_timeout 2s`, `statement_timeout 5s`, `idle_in_transaction_session_timeout 10s` | integration: held lock → 503 `service_busy`, no effect |
+
+## 5. Accepted assumptions and residual risks
+
+| ID | Assumption (PRD) | Residual risk | Mitigation outside this service |
+|---|---|---|---|
+| A-1 | No authentication or authorisation: any caller can pay from any firm. | **High** in production. | Authenticated gateway; bind payer to the caller's identity. Listed first in README improvements. |
+| A-7 | Clients reuse a key only to retry the same payment. | Medium: a new key on retry pays twice. | Client guidance in README and contract. |
+| — | Idempotency records are kept indefinitely in this version. | Low: table growth. | Retention job (README improvement). |
+| — | No rate limiting. | Medium: one client can saturate the pool; bounded by timeouts (503). | Gateway rate limits. |
+| — | Payment descriptions are stored as given (free text). | Low: stored content shown elsewhere could need escaping. | Consumers escape on output. |
+| — | Local-dev credentials in `scripts/local-dev.env`. | Low: only for local Docker. | Real deployments inject secrets via the environment. |
+| — | The database owner can `TRUNCATE ledger_entries`; the append-only trigger covers only UPDATE and DELETE. | Low: the owner account already has full control of the schema; the service account `app` has no TRUNCATE grant (tested). | Restrict owner access to migrations and operators; audit owner sessions. |
+# PRD — Firm Payments (bulk payment service)
+
+Status: accepted by owner, 2026-12-04
+
+Source: [`docs/REQ.md`](REQ.md), the task statement transcribed from `TA Firm Payments.pdf`.
+This document says **what** the service must do and **why**. It names no technology.
+
+---
+
+## 1. Context and goals
+
+Accounting firms on the platform each hold a balance. Firms owe each other money (overflow work,
+handed-over returns, referral fees) and settle these debts through their balances. Paying firms one
+by one is slow, so a firm may pay everyone it owes in **one bulk request**.
+
+Goals:
+
+- **G-1.** A firm pays several firms in one request, and the request is **all or nothing**: either
+  every payment is made or none is.
+- **G-2.** A firm can never spend more than its balance, even when many requests arrive at the same
+  time on different service instances.
+- **G-3.** Every movement of money can be traced and checked afterwards (audit trail).
+- **G-4.** Reviewers can clone, run and verify the service, including the sample request.
+
+## 2. Actors
+
+| Actor | Role |
+|---|---|
+| Paying firm (payer) | Sends a bulk payment request that debits its balance. |
+| Receiving firm (payee) | Gets its balance credited. Takes no action in the request. |
+| Operator | Runs the service, seeds firms, checks that balances and the payment history agree. |
+
+## 3. Out of scope
+
+- Authentication and authorisation of the caller (see A-1).
+- Creating, editing or deleting firms; deposits to and withdrawals from the platform (firms exist
+  with their balances, e.g. seeded as in the task).
+- Currencies other than US dollars; fees; exchange rates.
+- Reversing or refunding a payment.
+- Reading balances or payment history through the service, other than a health check.
+- A user interface.
+
+## 4. Functional requirements
+
+**FR-1. Bulk payment request.** The service accepts a bulk payment request from one paying firm.
+The request names the payer by its public identifier and lists one or more payments; each payment
+has an amount, the public identifier of the payee and a description (format in `docs/REQ.md`).
+
+**FR-2. Amount format.** An amount is a string with a positive number of US dollars and at most
+two decimal places: digits, optionally followed by a dot and one or two digits (`"300"`,
+`"5800.5"`, `"1200.75"`). It is converted exactly into whole cents. Everything else is rejected:
+zero, negatives, signs, exponents, spaces, more than two decimals, a dot without digits on either
+side, leading zeros (except a single `0` before the dot, as in `"0.50"`), non-ASCII digits, and
+JSON numbers, booleans or `null` instead of a string.
+
+**FR-3. Request validation.** A request is invalid, and rejected with no effect, when: the
+idempotency key (FR-12) is missing or malformed; the body is
+not valid JSON or not an object; a required field is missing, `null` or of the wrong type; an
+identifier is not a well-formed UUID; the payment list is empty or longer than the limit (NFR-5);
+a description is outside its length limit (NFR-5); an amount breaks FR-2 or NFR-5; the request
+contains fields the format does not define.
+
+**FR-4. Firms must exist.** The payer and every payee must be existing firms. If any of them does
+not exist, the whole request is denied with no effect.
+
+**FR-5. No payment to oneself.** A payment whose payee is the payer is not allowed; the whole
+request is denied with no effect.
+
+**FR-6. Several payments to the same payee.** A request may contain several payments to the same
+payee (the sample does). Each is a separate payment; the payee is credited with their sum.
+
+**FR-7. Sufficient funds.** The total of all payments in the request is computed by the service.
+If the payer's balance at the moment of the decision is less than the total, the **entire request
+is denied** with HTTP 422 and nothing changes.
+
+**FR-8. Successful payment.** Otherwise, in one indivisible step, the service:
+1. records every payment (payer, payee, amount in cents, description);
+2. debits the payer's balance by the total;
+3. credits each payee's balance by the sum of its payments;
+4. records the money movement in an append-only ledger (FR-10);
+
+and only then answers HTTP 201 with the created payments (FR-11).
+
+**FR-9. Balances never go negative.** No sequence of requests, concurrent or not, can make any
+firm's balance negative or larger than the balance limit (NFR-5).
+
+**FR-10. Ledger.** Every balance change is recorded in an append-only ledger in the same step as
+the change. One bulk payment is one ledger transaction whose entries (a debit of the payer, a
+credit per payment) sum to zero; it links to the payments it caused and has a creation time.
+Ledger records are never changed or deleted. For every firm, balance = opening balance + sum of its
+ledger entries; the operator can check this for all firms at any time.
+
+**FR-11. Responses.** Every response has a stable machine-readable body:
+- **201** — identifier of the bulk payment, the created payments (id, payee identifier, amount as a
+  string with two decimals, description) and the total.
+- **422** — denied by a business rule (FR-4, FR-5, FR-7, NFR-5 balance limit): an error code saying
+  which rule, and a human-readable message.
+- **400** — malformed or invalid request, including a missing idempotency key (FR-2, FR-3,
+  FR-12): an error code and the offending fields.
+- **409** — the idempotency key was already used with a different body (FR-12).
+- Other errors: a generic error code. No response ever contains internal details (stack traces,
+  database messages, queries).
+
+**FR-12. Mandatory idempotency key.** Every request **must** carry an idempotency key chosen by
+the client. A request without a key, or with a malformed one, is **not processed**: it is rejected
+with 400 and has no effect. A repeated request with the same key and the same body returns the
+outcome of the first one (same status and body) and moves no money again. The same key with a
+different body is rejected with an idempotency-conflict error and has no effect. Two concurrent
+requests with the same key move money at most once.
+
+## 5. Non-functional requirements
+
+**NFR-1. Several instances.** The service runs as several identical instances behind a load
+balancer over one shared relational database. Correctness must not depend on which instance serves
+a request or on any state kept inside an instance.
+
+**NFR-2. Concurrency safety.** Any number of concurrent requests, on any instances, touching the
+same firms in any combination and order, produce the same result as some one-at-a-time order of
+those requests: no lost updates, no overspending, no negative balance. Requests touching the same
+firms in opposite directions (A pays B while B pays A) both complete or are denied on their own
+merits; neither hangs.
+
+**NFR-3. Atomicity and durability.** A request is either fully applied or not applied at all,
+including when the service or database fails mid-request. A 201 is sent only after the change is
+durable.
+
+**NFR-4. Conservation.** The sum of all firm balances never changes through bulk payments. Debits
+equal credits for every request.
+
+**NFR-5. Limits:**
+- payments per request: 1 to 1,000;
+- one payment amount: $0.01 to $1,000,000,000.00;
+- description: 1 to 500 characters, not only whitespace;
+- request body: at most 1 MiB;
+- a request that would push any payee's balance above the balance limit
+  ($90,000,000,000,000,000.00, about the largest value that can be stored safely) is denied with
+  422 and no effect.
+
+**NFR-6. Performance**, measured on the reference
+setup of 3 service instances behind one load balancer and one database, with 10,000 firms:
+- sustained throughput: **300 requests/s** with 10 payments per request, random firms;
+- latency at that load: **p95 ≤ 150 ms, p99 ≤ 400 ms**;
+- server errors (5xx) and timeouts: **< 0.1 %** of requests;
+- hot-spot scenario: 50 concurrent clients all paying from the **same** payer: no invariant broken,
+  no deadlock, p99 ≤ 2 s;
+- after every load run all invariants hold (FR-9, FR-10 reconciliation, NFR-4).
+
+**NFR-7. Bounded waiting.** A request never waits indefinitely on contention; past a time limit it
+fails with a retryable server-busy error and no effect.
+
+**NFR-8. Operability.** The service starts with one command from a clean checkout, fails fast with
+a clear message when required configuration is missing, exposes a health check, and logs each
+request's outcome without logging full request bodies.
+
+**NFR-9. Verifiability.** The sample from the task can be run end to end and gives exactly the
+balances in `docs/REQ.md`. A reconciliation check (FR-10) can be run on demand.
+
+## 6. Assumptions
+
+| ID | Assumption | Risk |
+|---|---|---|
+| A-1 | Callers are trusted internal clients; the service does not authenticate them. Anyone who can reach it can move any firm's money. | High in production: must sit behind an authenticated gateway. Recorded in the README as the first improvement. |
+| A-2 | Firms and opening balances are created outside the service (seed data). Opening balance = the seeded balance. | Low. |
+| A-3 | The two tables from the task keep their columns and meaning; new tables and columns may be added (ledger, idempotency) and types may be widened. | Low; a reviewer may expect the exact schema. |
+| A-4 | Amounts are US dollars only; one cent is the smallest unit. | Low. |
+| A-5 | The sufficiency check uses the payer's balance at the moment of the decision, after earlier committed requests. Credits the payer receives later do not help an already denied request. | Low. |
+| A-6 | A payer that also appears as a payee is not allowed (FR-5), so a request can never fund itself. | Low. |
+| A-7 | Clients generate a fresh unique idempotency key per intended bulk payment and reuse it only for retries of that payment. Keys are kept long enough to cover client retries (retention period decided in `arch`). | Medium: a client that reuses a key for a new payment gets the old outcome or a conflict; a client that makes a new key on retry can pay twice. |
+| A-8 | Payment descriptions are free text and are stored and returned as is. | Low. |
+
+## 7. Acceptance criteria
+
+| ID | Given | When | Then | Covers |
+|---|---|---|---|---|
+| AC-1 | The three firms seeded as in `docs/REQ.md` | Pinecrest sends the sample request | 201; three payments recorded; balances Pinecrest $36,748.75, Lopez $1,700.75, Nair $14,050.50; total in the response $13,251.25 | FR-1, FR-6, FR-8, FR-11 |
+| AC-2 | A payer with balance $100.00 | It sends payments totalling $100.01 | 422 with the insufficient-funds code; no payment, ledger entry or balance change | FR-7, FR-11 |
+| AC-3 | A payer with balance $100.00 | It sends payments totalling exactly $100.00 | 201; payer balance $0.00 | FR-7, FR-8 |
+| AC-4 | Any valid request | Amounts `"300"`, `"5800.5"`, `"1200.75"`, `"0.01"` | Accepted and stored as 30000, 580050, 120075, 1 cents | FR-2 |
+| AC-5 | Any request | An amount is `"0"`, `"0.00"`, `"-1"`, `"+1"`, `"1e3"`, `" 1"`, `"1.234"`, `"1."`, `".5"`, `"01"`, `"١٢"`, `12`, `true`, `null`, or missing | 400 naming the field; nothing changes | FR-2, FR-3, FR-11 |
+| AC-6 | Any request | Body is not JSON, not an object, has a missing / `null` / wrong-typed / unknown field, a malformed UUID, an empty payment list, or exceeds a size limit | 400; nothing changes | FR-3, NFR-5 |
+| AC-6a | An otherwise valid request that would succeed | It is sent without an idempotency key, or with a malformed one | 400 naming the key; no payment, ledger entry or balance change | FR-3, FR-12 |
+| AC-7 | Seeded firms | The payer or any payee does not exist | 422 with the unknown-firm code; nothing changes | FR-4 |
+| AC-8 | Seeded firms | A payment's payee is the payer | 422 with the self-payment code; nothing changes | FR-5 |
+| AC-9 | A request whose last payment is invalid or whose payee does not exist | It is sent | No payment from the request is recorded and no balance changes | FR-8, NFR-3 |
+| AC-10 | A payer with balance $1,000.00 and the service on several instances | 50 concurrent requests of $100.00 each from that payer, spread over instances | Exactly 10 get 201, 40 get 422; payer balance $0.00; never negative | FR-9, NFR-1, NFR-2 |
+| AC-11 | Firms A and B with funds | Many concurrent requests A→B and B→A | All complete within the timeout with 201 or 422; no deadlock; balances and ledger agree | NFR-2, NFR-7 |
+| AC-12 | Any history of requests | Reconciliation is run | For every firm, balance = opening balance + its ledger entries; every ledger transaction sums to zero; the sum of all balances is unchanged | FR-10, NFR-4 |
+| AC-13 | A payee near the balance limit | A payment would push it over | 422 with the balance-limit code; nothing changes | NFR-5, FR-9 |
+| AC-14 | A request with an idempotency key that was already processed (201 or 422) | It is sent again with the same key and body | Same status and body as the first time; no money moves again | FR-12 |
+| AC-14a | An idempotency key already used | A request with that key and a different body is sent | 409 idempotency conflict; nothing changes | FR-12 |
+| AC-14b | A payer with funds | Several identical requests with the same key are sent concurrently | Money moves exactly once; every response is the same 201 or a retryable busy error, never a second payment | FR-12, NFR-2 |
+| AC-15 | Any error, including an internal failure | The response is read | It has the stable error body and no stack trace, query or database message | FR-11 |
+| AC-16 | Required configuration is missing | The service starts | It refuses to start with a clear message | NFR-8 |
+| AC-17 | The reference setup from NFR-6 | The load scenarios run | Targets of NFR-6 are met and AC-12 holds afterwards | NFR-6 |
+
+## 8. Decisions
+
+Owner's answers to the first review round (2026-12-04), already reflected above:
+
+| Q | Decision |
+|---|---|
+| Q-1 | 400 for invalid input, 422 for business denial. |
+| Q-2 | Unknown payer or payee: 422, nothing happens. |
+| Q-3 | A firm paying itself: the whole request is rejected with 422. |
+| Q-4 | Every request must have an idempotency key; requests without one are not processed (FR-12). |
+| Q-5 | Limits accepted as proposed (NFR-5). |
+| Q-6 | New tables may be added; integer columns widened to 64-bit. |
+| Q-7 | Unknown fields are rejected with 400. |
+| Q-8 | Performance targets accepted as proposed (NFR-6). |
+| Q-9 | No read endpoints; only the payment endpoint and a health check. |
+
+## 9. Open questions
+
+None.
