@@ -69,7 +69,7 @@ services:
       app2:
         condition: service_healthy
 
-  # Tooling container: tests, gate, mutation, migrations, reconciliation, autotests.
+  # Tooling container: tests, gate, mutation, migrations, autotests.
   # Not started by `docker compose up`; used with `docker compose run --rm dev ...`.
   dev:
     build:
@@ -81,14 +81,14 @@ services:
     volumes:
       - .:/app
     environment:
-      # Service account on the application database (reconciliation, manual checks).
+      # Service account on the application database (manual checks).
       DATABASE_URL: postgresql+psycopg://app:${APP_DB_PASSWORD:?run through make (scripts/local-dev.env)}@db:5432/firm_payments
       # Database owner, for `alembic upgrade head` (make migrate).
       MIGRATIONS_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?run through make (scripts/local-dev.env)}:${POSTGRES_PASSWORD:?run through make (scripts/local-dev.env)}@db:5432/firm_payments
       # Separate test database in the same server (docs/architecture.md section 9).
       TEST_DATABASE_URL: postgresql+psycopg://app:${APP_DB_PASSWORD:?run through make (scripts/local-dev.env)}@db:5432/firm_payments_test
       TEST_MIGRATIONS_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?run through make (scripts/local-dev.env)}:${POSTGRES_PASSWORD:?run through make (scripts/local-dev.env)}@db:5432/firm_payments_test
-      # Black-box autotests (PROJECT.md -> Autotests), seen from inside the compose network.
+      # Black-box autotests (autotests/), seen from inside the compose network.
       BASE_URL: http://nginx:8080
       AUTOTEST_DB_URL: postgresql://autotest_reader:${AUTOTEST_DB_PASSWORD:?run through make (scripts/local-dev.env)}@db:5432/firm_payments
     depends_on:

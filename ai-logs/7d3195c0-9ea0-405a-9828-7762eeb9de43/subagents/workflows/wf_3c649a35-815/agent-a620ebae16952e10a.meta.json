@@ -1,1 +1,0 @@
-{"agentType":"workflow-subagent","isBuiltIn":true,"description":"sweep:fallback-secrets","workflowPhase":"Discover","spawnDepth":1,"requestShape":"foreground","requestNonInteractive":false,"model":"sonnet","pickedEffortModel":"claude-opus-5-5","inWorkflowRun":true}

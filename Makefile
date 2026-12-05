@@ -1,21 +1,22 @@
-# Every command runs inside Docker on Python 3.13 (PROJECT.md -> Commands).
+# Every command runs inside Docker on Python 3.13.
 # Local-dev credentials: scripts/local-dev.env (LOCAL DEV ONLY).
 
 ENV_FILE ?= scripts/local-dev.env
 COMPOSE := docker compose --env-file $(ENV_FILE)
 DEV := $(COMPOSE) run --rm dev
 DB_OWNER_PSQL := $(COMPOSE) exec -T db sh -c 'psql -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d firm_payments'
+DB_FIRM_COUNT := $(COMPOSE) exec -T db sh -c 'psql -tA -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d firm_payments -c "SELECT count(*) FROM firms"'
 
 # Load-test topology (written in the perf phase under loadtests/).
 LOAD_COMPOSE := docker compose --env-file $(ENV_FILE) -f loadtests/docker-compose.load.yml
 SCENARIO ?= steady
 
 .PHONY: help build lock test gate lint format typecheck archcheck coverage audit mutation \
-        up down migrate seed sample reconcile logs \
+        up down migrate seed sample logs \
         autotest-up autotest autotest-down load-up load-run load-down
 
 help:
-	@echo "test | gate | mutation | up | down | migrate | seed | sample | reconcile | lock"
+	@echo "test | gate | mutation | up | down | migrate | seed | sample | lock"
 	@echo "autotest-up | autotest | autotest-down | load-up | load-run SCENARIO=steady|hotspot | load-down"
 
 ## --- Images and dependencies -----------------------------------------------------------
@@ -80,17 +81,20 @@ logs:
 migrate:
 	$(DEV) uv run alembic upgrade head
 
+# The seed is the task's INSERT unchanged (explicit ids), so it runs on an empty `firms` only.
 seed:
-	$(DB_OWNER_PSQL) < scripts/seed_sample.sql
+	@count=$$($(DB_FIRM_COUNT)) || exit 1; \
+	if [ "$$count" = "0" ]; then \
+		$(DB_OWNER_PSQL) < scripts/seed_sample.sql; \
+	else \
+		echo "firms is not empty: seed skipped (it runs on a fresh database)"; \
+	fi
 
 sample:
 	curl -sS -X POST localhost:8000/v1/bulk-payments -H 'Content-Type: application/json' -H "Idempotency-Key: $$(uuidgen)" --data @scripts/sample_request.json
 	@echo
 
-reconcile:
-	$(DEV) uv run python -m firm_payments.infrastructure.reconcile
-
-## --- Acceptance autotests (PROJECT.md -> Autotests) -------------------------------------
+## --- Acceptance autotests (autotests/) -------------------------------------
 autotest-up:
 	$(COMPOSE) down -v
 	$(COMPOSE) up -d --build --wait db app app2 nginx
@@ -103,7 +107,7 @@ autotest:
 autotest-down:
 	$(COMPOSE) down -v
 
-## --- Load tests (PROJECT.md -> Load tests; files written under loadtests/) --------------
+## --- Load tests (loadtests/) --------------
 load-up:
 	$(LOAD_COMPOSE) down -v
 	$(LOAD_COMPOSE) up -d --build --wait

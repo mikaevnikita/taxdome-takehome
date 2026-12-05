@@ -1,16 +1,15 @@
-"""Scenario `steady` - PRD NFR-6 throughput and latency, a mix close to real traffic.
+"""Scenario `steady` - throughput and latency, a mix close to real traffic.
 
-Load profile (set by loadtests/run.sh from the environment; defaults = the NFR-6 run):
+Load profile (set by loadtests/run.sh from the environment; defaults = the full run):
 - ``LOAD_USERS`` users (default 600), each waiting ``poisson(LOAD_RPS / LOAD_USERS)`` between
   requests (Locust built-in: an exponentially distributed wait with mean ``LOAD_USERS /
   LOAD_RPS`` s, 2 s at the defaults), so arrivals are Poisson at about ``LOAD_RPS`` (default
-  300 req/s) overall. PRD NFR-6 says requests arrive at random, independent intervals, not in
-  synchronised bursts. ``constant_throughput`` was used before and is wrong here: every user
-  kept the phase of its first task and Locust starts users on whole seconds, so 600 users fired
-  in one burst per second (see docs/load-test.md). The wait is added after the response, so a
-  user's rate is ``1 / (mean wait + mean latency)``: at the defaults a mean latency of 20 ms
-  lowers the achieved rate by 1 %,
-  which the 98 % rate tolerance below covers; ``hotspot`` keeps ``constant_throughput`` as the
+  300 req/s) overall: requests arrive at random, independent intervals, not in synchronised
+  bursts. ``constant_throughput`` is wrong here: every user keeps the phase of its first task
+  and Locust starts users on whole seconds, so 600 users would fire in one burst per second.
+  The wait is added after the response, so a user's rate is ``1 / (mean wait + mean
+  latency)``: at the defaults a mean latency of 20 ms lowers the achieved rate by 1 %, which
+  the 98 % rate tolerance below covers; ``hotspot`` keeps ``constant_throughput`` as the
   bursty case;
 - ramp / warm-up: users start linearly over ``LOAD_RAMP_S`` (default 60 s), so the rate grows
   0 -> 300 req/s; Locust resets its stats when the ramp ends (``--reset-stats``), so the
@@ -26,7 +25,7 @@ Request mix per user iteration:
   that got 201 or 422 (stats name ``bulk-payment replay``); expected the identical status and
   body, no money moved again.
 
-Thresholds (NFR-6): p95 <= 150 ms, p99 <= 400 ms, failures < 0.1 % (5xx including 503,
+Thresholds: p95 <= 150 ms, p99 <= 400 ms, failures < 0.1 % (5xx including 503,
 timeouts, connection errors, unexpected statuses, replay mismatches), achieved rate >= 98 % of
 ``LOAD_RPS`` (tolerance for the random arrivals and the latency added to each user's wait).
 """

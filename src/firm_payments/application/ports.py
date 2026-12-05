@@ -1,8 +1,10 @@
 """Ports: what the use case needs from storage, implemented in ``infrastructure``.
 
 All repositories work inside the transaction of the ``UnitOfWork`` that exposes them.
-Locking order: the idempotency key is claimed first, then firm rows are locked in one statement
-in primary-key order, so payments in opposite directions cannot deadlock.
+Locking order (docs/architecture.md section 6): the payer and every payee row are locked first, in
+one statement in primary-key order, so payments in opposite directions cannot deadlock; the
+idempotency key is looked up afterwards, under the payer's lock, so every request with the same
+(payer, key) runs after the previous one has committed.
 
 Implementations raise ``ServiceBusy`` when the database cannot serve the request in time
 (lock timeout, statement timeout, deadlock, connection pool exhausted, database unreachable);
@@ -14,33 +16,13 @@ from types import TracebackType
 from typing import Protocol, Self
 from uuid import UUID
 
-from firm_payments.application.dto import BulkPaymentResult, Outcome, StoredOutcome
+from firm_payments.application.dto import CreatedPayment, Outcome, StoredRequest
 from firm_payments.domain.firm import Firm
-from firm_payments.domain.transfer import TransferPlan
+from firm_payments.domain.transfer import PaymentOrder, TransferPlan
 
 
 class ServiceBusy(Exception):
     """The database could not serve the request in time; retry with the same idempotency key."""
-
-
-class IdempotencyRepository(Protocol):
-    """Idempotency keys and the outcomes stored under them."""
-
-    def claim(self, key: str, request_hash: str) -> bool:
-        """Insert the key with ``request_hash`` and no outcome.
-
-        Returns ``True`` if this transaction now owns the key, ``False`` if the key already
-        exists. Waits while another open transaction holds the same key.
-        """
-        ...
-
-    def get(self, key: str) -> StoredOutcome:
-        """Return the stored hash and outcome of an existing ``key``."""
-        ...
-
-    def save_outcome(self, key: str, outcome: Outcome) -> None:
-        """Store ``outcome`` (result or denial) for a key claimed by this transaction."""
-        ...
 
 
 class FirmRepository(Protocol):
@@ -58,14 +40,41 @@ class FirmRepository(Protocol):
         ...
 
 
-class TransferRepository(Protocol):
-    """Bulk payments, payments and ledger entries."""
+class PaymentRepository(Protocol):
+    """The task's ``payments`` table."""
 
-    def add(self, plan: TransferPlan, idempotency_key: str) -> BulkPaymentResult:
-        """Insert the bulk payment, its payments (request order) and its ledger entries.
+    def add(self, plan: TransferPlan) -> tuple[CreatedPayment, ...]:
+        """Insert one payment per order of ``plan`` (payer -> payee, amount, description).
 
-        Ledger entries: one debit of the payer (-total, no payment) and one credit per payment
-        (+amount, linked to that payment). Returns the stored result.
+        Every payee must have been locked through ``FirmRepository.lock_by_uuids`` in this
+        transaction. Returns the stored payments with their database ids, in request order.
+        """
+        ...
+
+
+class PaymentRequestRepository(Protocol):
+    """Requests remembered under (payer firm id, idempotency key), with their outcome."""
+
+    def find(self, payer_firm_id: int, idempotency_key: str) -> StoredRequest | None:
+        """Return the request this payer stored under ``idempotency_key``, or ``None``.
+
+        Called with the payer's row locked, so a concurrent request with the same payer and key
+        has either committed (and is found) or not started its lookup yet.
+        """
+        ...
+
+    def add(
+        self,
+        payer_firm_id: int,
+        idempotency_key: str,
+        orders: tuple[PaymentOrder, ...],
+        outcome: Outcome,
+    ) -> None:
+        """Store the request (``orders`` in request order) and its ``outcome``.
+
+        A ``BulkPaymentResult`` is stored with status 201 and linked to each of its payments; a
+        ``Denial`` with status 422 and no payments. The stored response is the exact body sent
+        to the client. Never called for an unknown payer.
         """
         ...
 
@@ -81,10 +90,10 @@ class UnitOfWork(Protocol):
     def firms(self) -> FirmRepository: ...
 
     @property
-    def transfers(self) -> TransferRepository: ...
+    def payments(self) -> PaymentRepository: ...
 
     @property
-    def idempotency(self) -> IdempotencyRepository: ...
+    def requests(self) -> PaymentRequestRepository: ...
 
     def __enter__(self) -> Self: ...
 

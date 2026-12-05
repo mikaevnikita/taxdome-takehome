@@ -1,1 +1,0 @@
-{"agentType":"workflow-subagent","isBuiltIn":true,"description":"report","workflowPhase":"Report","spawnDepth":1,"requestShape":"foreground","requestNonInteractive":false,"model":"claude-opus-5-5","modelNotNamed":true,"pickedEffortModel":"claude-opus-5-5","inWorkflowRun":true}

@@ -1,11 +1,11 @@
 """Data transfer objects of the bulk payment use case. All are frozen.
 
 ``Outcome`` is what a processed request produced: an accepted ``BulkPaymentResult`` (HTTP 201)
-or a business ``Denial`` (HTTP 422). Both are stored under the idempotency key and replayed.
+or a business ``Denial`` (HTTP 422). Both are stored under the payer and the idempotency key and
+replayed for a repeat with the same content (``StoredRequest``).
 """
 
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
@@ -46,16 +46,15 @@ class CreatedPayment:
 
 @dataclass(frozen=True, slots=True)
 class BulkPaymentResult:
-    """An accepted bulk payment (one ledger transaction).
+    """An accepted bulk payment (no request id, no timestamp: the client knows it by its key).
 
-    ``payments`` are in request order; ``created_at`` is timezone-aware (UTC).
+    ``payer_uuid`` is the paying firm, ``total`` the sum of all amounts computed by the server,
+    ``payments`` the stored payments in request order.
     """
 
-    bulk_payment_id: UUID
     payer_uuid: UUID
     total: Money
     payments: tuple[CreatedPayment, ...]
-    created_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,16 +66,17 @@ class Denial:
 
 
 Outcome = BulkPaymentResult | Denial
-"""Result of a processed request; stored under the idempotency key."""
+"""Result of a processed request; stored under the payer and the idempotency key."""
 
 
 @dataclass(frozen=True, slots=True)
-class StoredOutcome:
-    """What an idempotency key holds: the hash of the request that claimed it and its outcome.
+class StoredRequest:
+    """A request remembered under (payer, idempotency key) and the outcome it got.
 
-    ``outcome`` is ``None`` only while the claiming transaction is still open; a committed key
-    always has an outcome.
+    ``orders`` is the request's payments in request order (amounts in cents), compared by value
+    with a repeat's orders (docs/architecture.md section 3). ``outcome`` is the stored result or
+    denial; replaying it reproduces the exact response that was sent.
     """
 
-    request_hash: str
-    outcome: Outcome | None
+    orders: tuple[PaymentOrder, ...]
+    outcome: Outcome

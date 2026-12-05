@@ -1,18 +1,23 @@
 """SQL implementations of the application ports, bound to one open transaction.
 
-Bound parameters only. The claim and the balance update have a fixed shape so SQLAlchemy caches
-their compiled form: the claim is ``text`` (the PostgreSQL ``insert`` construct is not
-cacheable) and balances go as two arrays to ``unnest`` instead of a variable ``VALUES`` list.
+Bound parameters only. The balance update has a fixed shape so SQLAlchemy caches its compiled
+form: balances go as two arrays to ``unnest`` instead of a variable ``VALUES`` list.
+
+``payment_requests`` stores JSONB (docs/architecture.md section 5): ``request`` is the normalised
+request ``{"payments": [{"payee_firm_uuid", "amount_cents", "description"}, ...]}`` in request
+order; ``response`` is the exact response body that was sent, as in ``api/openapi.yaml``: the 201
+``BulkPaymentResult`` (``payer_firm_uuid``, ``total``, ``payments`` with ``id``,
+``payee_firm_uuid``, ``amount``, ``description``; amounts as strings with two decimals) or the 422
+``Error`` body ``{"error": {"code", "message"}}``.
 """
 
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from datetime import UTC, datetime
-from typing import Any, Final
-from uuid import UUID, uuid4
+from typing import Any, Final, cast
+from uuid import UUID
 
 import psycopg
-from sqlalchemy import BigInteger, Connection, bindparam, column, func, insert, select, text, update
+from sqlalchemy import BigInteger, Connection, bindparam, column, func, insert, select, update
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
@@ -21,28 +26,23 @@ from firm_payments.application.dto import (
     BulkPaymentResult,
     CreatedPayment,
     Denial,
+    DenialCode,
     Outcome,
-    StoredOutcome,
+    StoredRequest,
 )
 from firm_payments.application.ports import ServiceBusy
 from firm_payments.domain.firm import Firm
-from firm_payments.domain.money import Money
-from firm_payments.domain.transfer import TransferPlan
+from firm_payments.domain.money import Money, format_amount
+from firm_payments.domain.transfer import PaymentOrder, TransferPlan
 from firm_payments.infrastructure.tables import (
-    bulk_payments,
     firms,
-    idempotency_keys,
-    ledger_entries,
+    payment_request_payments,
+    payment_requests,
     payments,
 )
 
 BUSY_SQLSTATES: Final = frozenset({"55P03", "57014", "40P01"})
 """Lock timeout, statement timeout, deadlock: "busy, retry"."""
-
-CLAIM_STATEMENT: Final = text(
-    "INSERT INTO idempotency_keys (key, request_hash) VALUES (:key, :request_hash)"
-    " ON CONFLICT (key) DO NOTHING RETURNING key"
-)
 
 
 @contextmanager
@@ -63,100 +63,94 @@ def service_busy_on_database_contention() -> Iterator[None]:
         raise
 
 
-def _result_to_json(result: BulkPaymentResult) -> dict[str, Any]:
+REQUEST_KIND: Final = "bulk"
+"""``payment_requests.kind`` of a bulk payment request (the only kind)."""
+
+ACCEPTED_STATUS: Final = 201
+DENIED_STATUS: Final = 422
+
+
+def request_json(orders: tuple[PaymentOrder, ...]) -> dict[str, Any]:
+    """The normalised request stored in ``payment_requests.request``, payments in request order.
+
+    UUIDs as lower-case hyphenated strings, amounts as integer cents.
+    """
     return {
-        "bulk_payment_id": str(result.bulk_payment_id),
-        "payer_uuid": str(result.payer_uuid),
-        "total_cents": result.total.cents,
         "payments": [
             {
-                "id": payment.id,
-                "payee_uuid": str(payment.payee_uuid),
-                "amount_cents": payment.amount.cents,
-                "description": payment.description,
+                "payee_firm_uuid": str(order.payee_uuid),
+                "amount_cents": order.amount.cents,
+                "description": order.description,
             }
-            for payment in result.payments
-        ],
-        "created_at": result.created_at.isoformat(),
+            for order in orders
+        ]
     }
 
 
-def _result_from_json(data: dict[str, Any]) -> BulkPaymentResult:
-    return BulkPaymentResult(
-        bulk_payment_id=UUID(data["bulk_payment_id"]),
-        payer_uuid=UUID(data["payer_uuid"]),
-        total=Money(int(data["total_cents"])),
-        payments=tuple(
-            CreatedPayment(
-                id=int(payment["id"]),
-                payee_uuid=UUID(payment["payee_uuid"]),
-                amount=Money(int(payment["amount_cents"])),
-                description=str(payment["description"]),
-            )
-            for payment in data["payments"]
-        ),
-        created_at=datetime.fromisoformat(data["created_at"]),
+def orders_from_json(data: dict[str, Any]) -> tuple[PaymentOrder, ...]:
+    """Read ``payment_requests.request`` back into orders; inverse of ``request_json``."""
+    return tuple(
+        PaymentOrder(
+            payee_uuid=UUID(item["payee_firm_uuid"]),
+            amount=Money(int(item["amount_cents"])),
+            description=item["description"],
+        )
+        for item in data["payments"]
     )
 
 
-def _denial_to_json(denial: Denial) -> dict[str, Any]:
-    return {"code": denial.code, "message": denial.message}
-
-
-def _outcome_to_json(outcome: Outcome) -> dict[str, Any]:
+def response_json(outcome: Outcome) -> tuple[int, dict[str, Any]]:
+    """The status code (201 or 422) and the exact response body sent for ``outcome``."""
     if isinstance(outcome, Denial):
-        return _denial_to_json(outcome)
-    return _result_to_json(outcome)
+        return DENIED_STATUS, {"error": {"code": outcome.code, "message": outcome.message}}
+    return ACCEPTED_STATUS, {
+        "payer_firm_uuid": str(outcome.payer_uuid),
+        "total": format_amount(outcome.total),
+        "payments": [
+            {
+                "id": payment.id,
+                "payee_firm_uuid": str(payment.payee_uuid),
+                "amount": format_amount(payment.amount),
+                "description": payment.description,
+            }
+            for payment in outcome.payments
+        ],
+    }
 
 
-def _outcome_from_json(data: dict[str, Any]) -> Outcome:
-    """A denial has ``code``, an accepted result never has it."""
-    if "code" in data:
-        return Denial(code=data["code"], message=str(data["message"]))
-    return _result_from_json(data)
+def outcome_from_json(status_code: int, body: dict[str, Any]) -> Outcome:
+    """Read a stored status and body back into the outcome; inverse of ``response_json``.
 
-
-class SqlIdempotencyRepository:
-    """Outcomes are stored as JSONB with money in integer cents."""
-
-    def __init__(self, connection: Connection) -> None:
-        self._connection = connection
-
-    def claim(self, key: str, request_hash: str) -> bool:
-        with service_busy_on_database_contention():
-            return (
-                self._connection.execute(
-                    CLAIM_STATEMENT, {"key": key, "request_hash": request_hash}
-                ).first()
-                is not None
+    The 201 ``total`` may exceed one payment's maximum, so amounts are read back with integer
+    arithmetic here, not with ``parse_amount``.
+    """
+    if status_code == DENIED_STATUS:
+        error = body["error"]
+        # The code was written by ``response_json`` from a ``Denial``.
+        return Denial(code=cast(DenialCode, error["code"]), message=error["message"])
+    return BulkPaymentResult(
+        payer_uuid=UUID(body["payer_firm_uuid"]),
+        total=_money_from_text(body["total"]),
+        payments=tuple(
+            CreatedPayment(
+                id=int(item["id"]),
+                payee_uuid=UUID(item["payee_firm_uuid"]),
+                amount=_money_from_text(item["amount"]),
+                description=item["description"],
             )
+            for item in body["payments"]
+        ),
+    )
 
-    def get(self, key: str) -> StoredOutcome:
-        with service_busy_on_database_contention():
-            stored_hash, outcome = (
-                self._connection.execute(
-                    select(idempotency_keys.c.request_hash, idempotency_keys.c.outcome).where(
-                        idempotency_keys.c.key == key
-                    )
-                )
-                .tuples()
-                .one()
-            )
-        if outcome is None:
-            return StoredOutcome(request_hash=stored_hash, outcome=None)
-        return StoredOutcome(request_hash=stored_hash, outcome=_outcome_from_json(outcome))
 
-    def save_outcome(self, key: str, outcome: Outcome) -> None:
-        with service_busy_on_database_contention():
-            self._connection.execute(
-                update(idempotency_keys)
-                .where(idempotency_keys.c.key == key)
-                .values(outcome=_outcome_to_json(outcome))
-            )
+def _money_from_text(text: str) -> Money:
+    """``"13251.25"`` (as written by ``format_amount``) -> ``Money(1325125)``."""
+    dollars, _, cents = text.partition(".")
+    return Money(int(dollars) * 100 + int(cents))
 
 
 class SqlFirmRepository:
-    """``locked_ids`` (uuid -> id of every locked firm) spares the transfers a second lookup."""
+    """``locked_ids`` (uuid -> id of every locked firm) spares the payments a second lookup."""
 
     def __init__(self, connection: Connection) -> None:
         self._connection = connection
@@ -198,77 +192,102 @@ class SqlFirmRepository:
             )
 
 
-class SqlTransferRepository:
+class SqlPaymentRepository:
     """Every payee must have been locked through ``firms`` first, else ``add`` raises KeyError."""
 
     def __init__(self, connection: Connection, firms: SqlFirmRepository) -> None:
         self._connection = connection
         self._firms = firms
 
-    def add(self, plan: TransferPlan, idempotency_key: str) -> BulkPaymentResult:
+    def add(self, plan: TransferPlan) -> tuple[CreatedPayment, ...]:
+        """Insert one ``payments`` row per order in one statement; ids returned in request order."""
+        rows = [
+            {
+                "payer_firm_id": plan.payer.id,
+                "payee_firm_id": self._firms.locked_ids[order.payee_uuid],
+                "amount_cents": order.amount.cents,
+                "description": order.description,
+            }
+            for order in plan.orders
+        ]
         with service_busy_on_database_contention():
-            # The bulk payment is the ledger transaction, linked to the idempotency key.
-            bulk_id, bulk_uuid, created_at = (
-                self._connection.execute(
-                    insert(bulk_payments)
-                    .values(
-                        uuid=uuid4(),
-                        payer_firm_id=plan.payer.id,
-                        total_cents=plan.total.cents,
-                        idempotency_key=idempotency_key,
-                    )
-                    .returning(bulk_payments.c.id, bulk_payments.c.uuid, bulk_payments.c.created_at)
-                )
-                .tuples()
-                .one()
-            )
-            payment_rows = [
-                {
-                    "payer_firm_id": plan.payer.id,
-                    "payee_firm_id": self._firms.locked_ids[order.payee_uuid],
-                    "amount_cents": order.amount.cents,
-                    "description": order.description,
-                    "bulk_payment_id": bulk_id,
-                }
-                for order in plan.orders
-            ]
-            payment_ids = (
+            ids = (
                 self._connection.execute(
                     insert(payments).returning(payments.c.id, sort_by_parameter_order=True),
-                    payment_rows,
+                    rows,
                 )
                 .scalars()
                 .all()
             )
-            # One debit of -total, one credit per payment: the entries sum to zero.
-            debit = {
-                "bulk_payment_id": bulk_id,
-                "firm_id": plan.payer.id,
-                "payment_id": None,
-                "amount_cents": -plan.total.cents,
-            }
-            credits = [
-                {
-                    "bulk_payment_id": bulk_id,
-                    "firm_id": row["payee_firm_id"],
-                    "payment_id": payment_id,
-                    "amount_cents": row["amount_cents"],
-                }
-                for row, payment_id in zip(payment_rows, payment_ids, strict=True)
-            ]
-            self._connection.execute(insert(ledger_entries), [debit, *credits])
-        return BulkPaymentResult(
-            bulk_payment_id=bulk_uuid,
-            payer_uuid=plan.payer.uuid,
-            total=plan.total,
-            payments=tuple(
-                CreatedPayment(
-                    id=payment_id,
-                    payee_uuid=order.payee_uuid,
-                    amount=order.amount,
-                    description=order.description,
-                )
-                for order, payment_id in zip(plan.orders, payment_ids, strict=True)
-            ),
-            created_at=created_at.astimezone(UTC),
+        return tuple(
+            CreatedPayment(
+                id=int(payment_id),
+                payee_uuid=order.payee_uuid,
+                amount=order.amount,
+                description=order.description,
+            )
+            for payment_id, order in zip(ids, plan.orders, strict=True)
         )
+
+
+class SqlPaymentRequestRepository:
+    """``payment_requests`` and ``payment_request_payments``; rows are only inserted."""
+
+    def __init__(self, connection: Connection) -> None:
+        self._connection = connection
+
+    def find(self, payer_firm_id: int, idempotency_key: str) -> StoredRequest | None:
+        """Select ``request``, ``status_code``, ``response`` by (payer firm id, key)."""
+        with service_busy_on_database_contention():
+            row = (
+                self._connection.execute(
+                    select(
+                        payment_requests.c.request,
+                        payment_requests.c.status_code,
+                        payment_requests.c.response,
+                    ).where(
+                        payment_requests.c.payer_firm_id == payer_firm_id,
+                        payment_requests.c.idempotency_key == idempotency_key,
+                    )
+                )
+                .tuples()
+                .one_or_none()
+            )
+        if row is None:
+            return None
+        request, status_code, response = row
+        return StoredRequest(
+            orders=orders_from_json(request),
+            outcome=outcome_from_json(int(status_code), response),
+        )
+
+    def add(
+        self,
+        payer_firm_id: int,
+        idempotency_key: str,
+        orders: tuple[PaymentOrder, ...],
+        outcome: Outcome,
+    ) -> None:
+        """Insert the request row (kind ``bulk``) and, for a 201, one link row per payment."""
+        status_code, response = response_json(outcome)
+        with service_busy_on_database_contention():
+            request_id = self._connection.execute(
+                insert(payment_requests)
+                .values(
+                    payer_firm_id=payer_firm_id,
+                    idempotency_key=idempotency_key,
+                    kind=REQUEST_KIND,
+                    request=request_json(orders),
+                    status_code=status_code,
+                    response=response,
+                )
+                .returning(payment_requests.c.id)
+            ).scalar_one()
+            if isinstance(outcome, BulkPaymentResult):
+                self._connection.execute(
+                    insert(payment_request_payments),
+                    [
+                        {"payment_id": payment.id, "payment_request_id": request_id}
+                        for payment in outcome.payments
+                    ],
+                )

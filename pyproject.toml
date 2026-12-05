@@ -24,7 +24,7 @@ dev = [
     "pytest-timeout>=2.3,<3",
     "ruff>=0.8",
 ]
-# Locust for the load tests (PROJECT.md -> Load tests); installed only in the `load` image target.
+# Locust for the load tests (loadtests/); installed only in the `load` image target.
 load = [
     "locust>=2.32,<3",
 ]
@@ -95,7 +95,7 @@ init_forbid_extra = true
 init_typed = true
 warn_required_dynamic_aliases = true
 
-# --- Architecture (CLAUDE.md section 2, docs/architecture.md section 2) -------------------
+# --- Architecture (docs/architecture.md section 2) -------------------
 [tool.importlinter]
 root_package = "firm_payments"
 include_external_packages = true
@@ -160,7 +160,7 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 norecursedirs = [".*", "vendor", "mutants", "ai-logs", "docs", "migrations", "scripts"]
 addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
-# Every test gets a timeout (CLAUDE.md section 3); concurrent tests may set a lower one.
+# Every test gets a timeout; concurrent tests may set a lower one.
 timeout = 60
 markers = [
     "integration: needs the real PostgreSQL test database (TEST_DATABASE_URL)",
@@ -182,10 +182,10 @@ exclude_also = [
     "^\\s*\\.\\.\\.$",
 ]
 
-# --- Mutation testing (PROJECT.md -> Commands -> Mutation) --------------------------------
+# --- Mutation testing (`make mutation`) --------------------------------
 [tool.mutmut]
 # The whole package is copied into mutants/ (so tests can import every layer); only the
-# domain is mutated (CLAUDE.md section 3).
+# domain is mutated.
 source_paths = ["src/"]
 only_mutate = [
     "src/firm_payments/domain/*",

@@ -1,28 +1,29 @@
 #!/bin/sh
-# Invariant check after a load run (PRD NFR-6 last bullet, AC-12, AC-17). Run by
-# loadtests/run.sh after every scenario; can also be run on its own while the load topology
-# is up and idle:
+# Invariant check after a load run: the balance check and the stored data still hold.
+# Run by loadtests/run.sh after every scenario; can also be run on its own while the load
+# topology is up and idle:
 #
-#   sh loadtests/check_invariants.sh <out_dir> [since_bulk_payment_id] [since_utc_timestamp]
+#   sh loadtests/check_invariants.sh <out_dir> [since_payment_request_id] [since_utc_timestamp]
 #
-#   out_dir                 - run directory; read: <out_dir>/client/outcomes-*.tsv (written by
-#                             the load generator); written: <out_dir>/invariants.txt
-#   since_bulk_payment_id   - highest bulk_payments.id before the run (default 0)
-#   since_utc_timestamp     - start of the run, for the database log scan (default: whole log)
+#   out_dir                   - run directory; read: <out_dir>/client/outcomes-*.tsv (written
+#                               by the load generator, may be absent); written:
+#                               <out_dir>/invariants.txt, <out_dir>/invariants-sql.txt
+#   since_payment_request_id  - highest payment_requests.id before the run (default 0)
+#   since_utc_timestamp       - start of the run, for the database log scan (default: whole log)
 #
 # Checks (exit code 1 if any fails):
-# 1. the service's reconciliation `python -m firm_payments.infrastructure.reconcile`
-#    (balance = opening + ledger entries for every firm; entries of every bulk payment sum to
-#    zero and the debit equals -total; sum of balances = sum of opening balances);
-# 2. loadtests/invariants.sql as `autotest_reader` (SELECT only): balances in range, seed
-#    intact, no partial writes, double entry per payment, idempotency outcomes consistent,
-#    and the client's view of this run agrees with the database;
-# 3. no deadlock reported in the database log since the run started;
-# 4. every service of the topology is still running (no crashed or OOM-killed instance).
+# 1. loadtests/invariants.sql as `autotest_reader` (SELECT only): the balance check
+#    (docs/architecture.md section 10) against the seeded start balances in
+#    loadtest.start_balances - for every firm balance = start + received - paid, no negative
+#    balance, sum of balances unchanged; payments linked to exactly one 201 request with the
+#    same payer, 201 totals and response payments match the linked payments, no 422 request
+#    has payments, no self-payment; and the client's view of this run agrees with the database;
+# 2. no deadlock reported in the database log since the run started;
+# 3. every service of the topology is still running (no crashed or OOM-killed instance).
 set -eu
 
 cd "$(dirname "$0")/.."
-OUT_DIR="${1:?usage: check_invariants.sh <out_dir> [since_bulk_payment_id] [since_utc_timestamp]}"
+OUT_DIR="${1:?usage: check_invariants.sh <out_dir> [since_payment_request_id] [since_utc_timestamp]}"
 SINCE_ID="${2:-0}"
 SINCE_TS="${3:-}"
 ENV_FILE="${ENV_FILE:-scripts/local-dev.env}"
@@ -34,19 +35,8 @@ mkdir -p "$OUT_DIR"
 : > "$REPORT"
 say() { echo "$*" | tee -a "$REPORT"; }
 
-# 1. Reconciliation (the service's own module, as the service account).
-say "== reconcile (firm_payments.infrastructure.reconcile)"
-if RECONCILE=$($COMPOSE run --rm --no-deps -T reconcile 2>&1); then
-    say "$RECONCILE"
-    say "reconcile: OK"
-else
-    say "$RECONCILE"
-    say "reconcile: FAILED"
-    FAILED=1
-fi
-
-# 2. SQL invariants plus the client's outcomes of this run.
-say "== invariants.sql (since bulk_payments.id > $SINCE_ID)"
+# 1. Balance check, structural invariants and the client's outcomes of this run.
+say "== invariants.sql (balance check; this run: payment_requests.id > $SINCE_ID)"
 SQL_OUT="$OUT_DIR/invariants-sql.txt"
 {
     echo "CREATE TEMP TABLE client_outcomes (key text PRIMARY KEY, status integer NOT NULL);"
@@ -73,7 +63,7 @@ else
     say "invariants.sql: OK ($CHECKS checks)"
 fi
 
-# 3. Deadlocks and lock timeouts from the database log.
+# 2. Deadlocks and lock timeouts from the database log.
 say "== database log"
 if [ -n "$SINCE_TS" ]; then
     DB_LOG=$($COMPOSE logs --no-color --since "$SINCE_TS" db 2>&1)
@@ -89,7 +79,7 @@ if [ "$DEADLOCKS" -ne 0 ]; then
     FAILED=1
 fi
 
-# 4. Every service still running.
+# 3. Every service still running.
 say "== services"
 RUNNING=$($COMPOSE ps --status running --services | sort | tr '\n' ' ')
 say "running: $RUNNING"

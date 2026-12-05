@@ -2,6 +2,10 @@
 
 Responses never contain tracebacks, exception text, SQL or driver messages. Exceptions not
 handled here are answered 500 by the ``log_request`` middleware in ``routes``.
+
+Every error response is built with ``request`` through ``error_response`` or
+``denial_response``, which note the error code in ``request.state.error_code`` for the request
+log line (``request.state`` is shared by the middleware, the handlers and the routes).
 """
 
 from http import HTTPStatus
@@ -55,12 +59,16 @@ class InvalidRequest(Exception):
 
 
 def error_response(
+    request: Request,
     status_code: int,
     code: ErrorCode,
     message: str,
+    *,
     details: tuple[ErrorDetail, ...] | None = None,
     headers: dict[str, str] | None = None,
 ) -> JSONResponse:
+    """Build the stable error body and note ``code`` for the request log line."""
+    request.state.error_code = code
     body = ErrorResponse(
         error=ErrorBody(
             code=code,
@@ -75,8 +83,8 @@ def error_response(
     )
 
 
-def denial_response(denial: Denial) -> JSONResponse:
-    return error_response(422, denial.code, denial.message)
+def denial_response(request: Request, denial: Denial) -> JSONResponse:
+    return error_response(request, 422, denial.code, denial.message)
 
 
 def validation_details(error: ValidationError) -> tuple[ErrorDetail, ...]:
@@ -108,17 +116,20 @@ def field_path(location: tuple[int | str, ...]) -> str:
 def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(InvalidRequest)
-    async def invalid_request(_request: Request, exc: InvalidRequest) -> JSONResponse:
-        return error_response(400, "invalid_request", INVALID_REQUEST_MESSAGE, exc.details)
+    async def invalid_request(request: Request, exc: InvalidRequest) -> JSONResponse:
+        return error_response(
+            request, 400, "invalid_request", INVALID_REQUEST_MESSAGE, details=exc.details
+        )
 
     @app.exception_handler(IdempotencyConflict)
-    async def idempotency_conflict(_request: Request, _exc: IdempotencyConflict) -> JSONResponse:
-        return error_response(409, "idempotency_key_conflict", CONFLICT_MESSAGE)
+    async def idempotency_conflict(request: Request, _exc: IdempotencyConflict) -> JSONResponse:
+        return error_response(request, 409, "idempotency_key_conflict", CONFLICT_MESSAGE)
 
     @app.exception_handler(ServiceBusy)
-    async def service_busy(_request: Request, _exc: ServiceBusy) -> JSONResponse:
+    async def service_busy(request: Request, _exc: ServiceBusy) -> JSONResponse:
         """Nothing was written and the key was not consumed, so the client may retry with it."""
         return error_response(
+            request,
             503,
             "service_busy",
             SERVICE_BUSY_MESSAGE,
@@ -126,16 +137,17 @@ def install_error_handlers(app: FastAPI) -> None:
         )
 
     @app.exception_handler(HTTPException)
-    async def routing_error(_request: Request, exc: HTTPException) -> JSONResponse:
+    async def routing_error(request: Request, exc: HTTPException) -> JSONResponse:
         """Only routing raises ``HTTPException``; other statuses fail closed as 500."""
         if exc.status_code == HTTPStatus.NOT_FOUND:
-            return error_response(HTTPStatus.NOT_FOUND, "not_found", NOT_FOUND_MESSAGE)
+            return error_response(request, HTTPStatus.NOT_FOUND, "not_found", NOT_FOUND_MESSAGE)
         if exc.status_code == HTTPStatus.METHOD_NOT_ALLOWED:
             headers = None if exc.headers is None else dict(exc.headers)
             return error_response(
+                request,
                 HTTPStatus.METHOD_NOT_ALLOWED,
                 "method_not_allowed",
                 METHOD_NOT_ALLOWED_MESSAGE,
                 headers=headers,
             )
-        return error_response(500, "internal_error", INTERNAL_ERROR_MESSAGE)
+        return error_response(request, 500, "internal_error", INTERNAL_ERROR_MESSAGE)

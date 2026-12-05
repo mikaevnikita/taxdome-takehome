@@ -1,4 +1,4 @@
-# Load-test topology (PROJECT.md -> Load tests; docs/load-test.md).
+# Load-test topology (docs/architecture.md section 9).
 #
 #   locust (tools) -> nginx (round robin) -> app1, app2, app3 -> db (PostgreSQL 17)
 #
@@ -10,7 +10,7 @@
 #   make load-run SCENARIO=steady    -> loadtests/run.sh steady  (or hotspot)
 #   make load-down                   -> down -v
 #
-# Resource limits are pinned so runs are comparable (PROJECT.md -> Load tests). Sum of CPU
+# Resource limits are pinned so runs are comparable. Sum of CPU
 # limits: 3 x 1 (app) + 2 (db) + 1 (nginx) + 4 (locust) = 10 of the 12 Docker CPUs; memory
 # 3 x 512m + 2g + 128m + 2g, about 5.6 GiB of the ~7.6 GiB Docker memory.
 # Paths are relative to this file's directory (loadtests/).
@@ -102,18 +102,6 @@ services:
     command: ["alembic", "upgrade", "head"]
     environment:
       MIGRATIONS_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?run through make (scripts/local-dev.env)}:${POSTGRES_PASSWORD:?run through make (scripts/local-dev.env)}@db:5432/firm_payments
-    depends_on:
-      db:
-        condition: service_healthy
-
-  # The service's own reconciliation (AC-12) as the service account (loadtests/check_invariants.sh).
-  reconcile:
-    image: firm_payments_load-app:local
-    pull_policy: never
-    profiles: ["tools"]
-    command: ["python", "-m", "firm_payments.infrastructure.reconcile"]
-    environment:
-      DATABASE_URL: postgresql+psycopg://app:${APP_DB_PASSWORD:?run through make (scripts/local-dev.env)}@db:5432/firm_payments
     depends_on:
       db:
         condition: service_healthy

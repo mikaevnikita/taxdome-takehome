@@ -1,77 +1,36 @@
-"""Fixtures shared by the integration tests (real PostgreSQL, see ``tests/conftest.py``).
+"""Fixtures of the integration tests: the use case on ``SqlUnitOfWork`` over the test database.
 
-- ``use_case``: ``MakeBulkPayment`` wired to ``SqlUnitOfWork`` as the service account ``app``,
-  exactly as ``main.build_app`` wires it;
-- ``db_rejects``: runs one statement in a savepoint, expects the database to reject it and
-  returns the driver error (``sqlstate``, ``diag``) for exact assertions;
-- ``service_engine``: ``service_engine(pool_size)`` builds an engine with
-  ``infrastructure.db.create_db_engine`` as the service account ``app``, so it has the service's
-  pool and per-connection timeouts (``lock_timeout``, ``statement_timeout``); each engine stands
-  for one service instance and is disposed after the test. ``service_engine(pool_size, url)``
-  uses another URL (e.g. an unreachable database).
-
-Test modules cannot import each other (``--import-mode=importlib``), so shared helpers are
-fixtures. Modules annotate ``db_rejects`` with a local ``Callable[..., psycopg.Error]`` alias and
-``db_state`` with ``DbState`` imported from ``tests/conftest.py`` under ``TYPE_CHECKING`` only.
+``service_instance(pool_size)`` builds one service instance exactly as ``main.build_app`` wires
+it: ``MakeBulkPayment`` over ``SqlUnitOfWork`` on an engine from ``create_db_engine`` (the
+service's pool and per-connection lock and statement timeouts) as the service account ``app``.
+Each instance has its own engine, so several instances share nothing but the database. Engines
+are disposed after the test.
 """
 
 from collections.abc import Callable, Iterator
-from typing import Any
+from functools import partial
 
-import psycopg
 import pytest
-from sqlalchemy import Connection, Engine, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy import Engine
 
 from firm_payments.application.make_bulk_payment import MakeBulkPayment
 from firm_payments.infrastructure.config import Settings
 from firm_payments.infrastructure.db import create_db_engine
 from firm_payments.infrastructure.unit_of_work import SqlUnitOfWork
 
-DbRejects = Callable[..., psycopg.Error]
-"""Type of the ``db_rejects`` fixture: ``(conn, sql, params=None) -> psycopg.Error``."""
-ServiceEngine = Callable[..., Engine]
-"""Type of the ``service_engine`` fixture: ``(pool_size, url=None) -> Engine``."""
-
-
-@pytest.fixture
-def use_case(migrated_database: None, app_engine: Engine) -> MakeBulkPayment:
-    """The use case on ``SqlUnitOfWork`` over the ``app`` engine (one transaction per call)."""
-    return MakeBulkPayment(lambda: SqlUnitOfWork(app_engine))
-
-
-def _rejects(conn: Connection, sql: str, params: dict[str, Any] | None = None) -> psycopg.Error:
-    """Run ``sql`` in a savepoint, expect the database to reject it, return the driver error."""
-    with pytest.raises(DBAPIError) as caught, conn.begin_nested():
-        conn.execute(text(sql), params or {})
-    error = caught.value.orig
-    assert isinstance(error, psycopg.Error)
-    return error
-
-
-@pytest.fixture
-def db_rejects() -> DbRejects:
-    """``db_rejects(conn, sql, params=None)``: the statement fails; returns the driver error.
-
-    The savepoint is rolled back, so the surrounding test transaction stays usable and the
-    test can then prove that nothing was written.
-    """
-    return _rejects
+ServiceEngine = Callable[[int], Engine]
+"""Type of the ``service_engine`` fixture: ``(pool_size) -> Engine``."""
+ServiceInstance = Callable[[int], MakeBulkPayment]
+"""Type of the ``service_instance`` fixture: ``(pool_size) -> MakeBulkPayment``."""
 
 
 @pytest.fixture
 def service_engine(migrated_database: None, app_database_url: str) -> Iterator[ServiceEngine]:
-    """``service_engine(pool_size, url=None)``: an engine built by ``create_db_engine`` exactly
-    as the service builds it (pool, ``lock_timeout = 2s``, ``statement_timeout = 5s``), as the
-    service account ``app`` unless ``url`` is given. Every engine is disposed after the test."""
+    """``service_engine(pool_size)``: an engine as the service builds it, as ``app``."""
     engines: list[Engine] = []
 
-    def build(pool_size: int, url: str | None = None) -> Engine:
-        settings = Settings(
-            database_url=app_database_url if url is None else url,
-            db_pool_size=pool_size,
-            log_level="INFO",
-        )
+    def build(pool_size: int) -> Engine:
+        settings = Settings(database_url=app_database_url, db_pool_size=pool_size, log_level="INFO")
         engine = create_db_engine(settings)
         engines.append(engine)
         return engine
@@ -79,3 +38,19 @@ def service_engine(migrated_database: None, app_database_url: str) -> Iterator[S
     yield build
     for engine in engines:
         engine.dispose()
+
+
+@pytest.fixture
+def service_instance(service_engine: ServiceEngine) -> ServiceInstance:
+    """``service_instance(pool_size)``: one service instance with its own engine."""
+
+    def build(pool_size: int) -> MakeBulkPayment:
+        return MakeBulkPayment(partial(SqlUnitOfWork, service_engine(pool_size)))
+
+    return build
+
+
+@pytest.fixture
+def use_case(service_instance: ServiceInstance) -> MakeBulkPayment:
+    """One service instance with a pool of 2 connections."""
+    return service_instance(2)

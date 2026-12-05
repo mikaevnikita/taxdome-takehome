@@ -28,7 +28,7 @@ class TransferPlan:
     """An accepted bulk payment; ``orders`` in request order.
 
     ``new_balances`` holds ``(firm id, cents)`` for the payer and every distinct payee, sorted by
-    id. Ledger: one payer debit of -total and one credit per order, summing to zero.
+    id. The payer is debited ``total``, which equals the sum credited to the payees.
     """
 
     payer: Firm

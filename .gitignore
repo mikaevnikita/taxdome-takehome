@@ -13,5 +13,6 @@ mutants/
 .coverage.*
 coverage.xml
 
-# Raw load-test output (loadtests/run.sh default LOAD_OUT_DIR)
-docs/loadtests/results/
+# Local AI tooling (not part of the service)
+.claude/
+CLAUDE.md

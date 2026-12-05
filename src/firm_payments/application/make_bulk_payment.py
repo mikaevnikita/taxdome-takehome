@@ -1,15 +1,20 @@
-"""Use case: make a bulk payment, all or nothing, exactly once per idempotency key.
+"""Use case: make a bulk payment, all or nothing, exactly once per payer and idempotency key.
 
-One transaction: claim the key (an existing key is a replay or a conflict, no writes) -> lock the
-firms -> ``plan_transfer`` -> write balances, payments and ledger -> store the outcome -> commit.
+One transaction: lock the firms -> look up the key under the payer's lock (a stored request is a
+replay or a conflict, no writes) -> ``plan_transfer`` -> write balances and payments -> store the
+request with its outcome -> commit.
 """
 
-import hashlib
-import json
 from typing import Final
 
-from firm_payments.application.dto import Denial, DenialCode, MakeBulkPaymentCommand, Outcome
-from firm_payments.application.ports import ServiceBusy, UnitOfWorkFactory
+from firm_payments.application.dto import (
+    BulkPaymentResult,
+    Denial,
+    DenialCode,
+    MakeBulkPaymentCommand,
+    Outcome,
+)
+from firm_payments.application.ports import UnitOfWorkFactory
 from firm_payments.domain.errors import (
     BalanceLimitExceeded,
     DomainError,
@@ -30,24 +35,7 @@ DENIAL_MESSAGES: Final[dict[DenialCode, str]] = {
 
 
 class IdempotencyConflict(Exception):
-    """The idempotency key was already used with a different request (HTTP 409)."""
-
-
-def request_hash(command: MakeBulkPaymentCommand) -> str:
-    """SHA-256 of the parsed request without the key; body formatting does not change it."""
-    canonical = {
-        "payer_uuid": str(command.payer_uuid),
-        "payments": [
-            {
-                "amount_cents": order.amount.cents,
-                "payee_uuid": str(order.payee_uuid),
-                "description": order.description,
-            }
-            for order in command.orders
-        ],
-    }
-    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(encoded.encode("ascii")).hexdigest()
+    """The payer already used the idempotency key for a request with other content (HTTP 409)."""
 
 
 def denial_for(error: DomainError) -> Denial:
@@ -73,29 +61,50 @@ class MakeBulkPayment:
         self._uow_factory = uow_factory
 
     def execute(self, command: MakeBulkPaymentCommand) -> Outcome:
-        """Return a new or replayed outcome; a replay is not re-decided and writes nothing."""
-        key = command.idempotency_key
-        fingerprint = request_hash(command)
+        """Return a new or replayed outcome in one unit of work (docs/architecture.md section 6).
+
+        1. Lock the payer and every payee in one statement (``uow.firms.lock_by_uuids``).
+        2. Unknown payer: return ``Denial(unknown_firm)``; nothing is stored (no payer to store
+           it for), so the key is not consumed.
+        3. Look up ``(payer id, idempotency_key)`` under the payer's lock
+           (``uow.requests.find``). Found with ``orders`` equal to ``command.orders`` (value
+           equality, request order): return the stored outcome, not re-decided, even if balances
+           changed since; nothing is written. Found with different orders: raise
+           ``IdempotencyConflict``; nothing is written.
+        4. Decide with ``plan_transfer`` on the locked firms; a business error becomes a
+           ``Denial`` via ``denial_for``.
+        5. Write: accepted -> ``uow.firms.set_balances``, ``uow.payments.add`` and
+           ``uow.requests.add`` with the ``BulkPaymentResult`` (status 201); denied ->
+           ``uow.requests.add`` with the ``Denial`` (status 422) only.
+        6. Commit, then return the outcome.
+
+        ``ServiceBusy`` from a repository propagates; the transaction is rolled back and nothing
+        is stored.
+        """
+        payee_uuids = {order.payee_uuid for order in command.orders}
         with self._uow_factory() as uow:
-            if not uow.idempotency.claim(key, fingerprint):
-                # Read only: leaving the block without commit writes nothing.
-                stored = uow.idempotency.get(key)
-                if stored.request_hash != fingerprint:
-                    raise IdempotencyConflict
-                if stored.outcome is None:
-                    raise ServiceBusy
-                return stored.outcome
-            payee_uuids = {order.payee_uuid for order in command.orders}
             firms = uow.firms.lock_by_uuids(frozenset({command.payer_uuid} | payee_uuids))
+            payer = firms.get(command.payer_uuid)
+            if payer is None:
+                # Leaving the block without commit writes nothing.
+                return denial_for(UnknownFirm((command.payer_uuid,)))
+            stored = uow.requests.find(payer.id, command.idempotency_key)
+            if stored is not None:
+                if stored.orders != command.orders:
+                    raise IdempotencyConflict
+                return stored.outcome
             outcome: Outcome
             try:
                 plan = plan_transfer(command.payer_uuid, command.orders, firms)
             except (UnknownFirm, SelfPayment, InsufficientFunds, BalanceLimitExceeded) as error:
-                # A denial stores only the outcome under the key.
                 outcome = denial_for(error)
             else:
                 uow.firms.set_balances(plan.new_balances)
-                outcome = uow.transfers.add(plan, key)
-            uow.idempotency.save_outcome(key, outcome)
+                outcome = BulkPaymentResult(
+                    payer_uuid=command.payer_uuid,
+                    total=plan.total,
+                    payments=uow.payments.add(plan),
+                )
+            uow.requests.add(payer.id, command.idempotency_key, command.orders, outcome)
             uow.commit()
         return outcome

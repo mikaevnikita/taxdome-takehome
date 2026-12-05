@@ -6,7 +6,6 @@ import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from datetime import UTC
 from typing import Any, Final
 from uuid import UUID
 
@@ -154,9 +153,8 @@ def is_json_content_type(content_type: str | None) -> bool:
 
 
 def result_response(result: BulkPaymentResult) -> JSONResponse:
-    """Build the 201 response, for a new and a replayed result alike."""
+    """Build the 201 response, for a new and a replayed result alike (the same body both times)."""
     body = BulkPaymentResponse(
-        bulk_payment_id=str(result.bulk_payment_id),
         payer_firm_uuid=str(result.payer_uuid),
         total=format_amount(result.total),
         payments=[
@@ -168,7 +166,6 @@ def result_response(result: BulkPaymentResult) -> JSONResponse:
             )
             for payment in result.payments
         ],
-        created_at=result.created_at.astimezone(UTC),
     )
     return JSONResponse(status_code=201, content=body.model_dump(mode="json"))
 
@@ -183,8 +180,7 @@ async def post_bulk_payment(request: Request) -> JSONResponse:
     use_case: MakeBulkPayment = request.app.state.make_bulk_payment
     outcome = await run_in_threadpool(use_case.execute, command)
     if isinstance(outcome, Denial):
-        return denial_response(outcome)
-    request.state.bulk_payment_id = str(outcome.bulk_payment_id)  # for ``log_request``
+        return denial_response(request, outcome)
     return result_response(outcome)
 
 
@@ -193,7 +189,7 @@ async def get_health(request: Request) -> JSONResponse:
     check_database: Callable[[], bool] = request.app.state.check_database
     if await run_in_threadpool(check_database):
         return JSONResponse(status_code=200, content=HealthResponse(status="ok").model_dump())
-    return error_response(503, "service_busy", DATABASE_UNREACHABLE_MESSAGE)
+    return error_response(request, 503, "service_busy", DATABASE_UNREACHABLE_MESSAGE)
 
 
 async def log_request(
@@ -216,37 +212,28 @@ async def log_request(
             type(error.orig).__name__,
             sqlstate,
         )
-        response = error_response(500, "internal_error", INTERNAL_ERROR_MESSAGE)
+        response = error_response(request, 500, "internal_error", INTERNAL_ERROR_MESSAGE)
     except Exception:
         logger.exception("Unhandled exception while handling a request")
-        response = error_response(500, "internal_error", INTERNAL_ERROR_MESSAGE)
+        response = error_response(request, 500, "internal_error", INTERNAL_ERROR_MESSAGE)
     _log_outcome(request, response.status_code, started)
     return response
 
 
 def _log_outcome(request: Request, status: int, started: float) -> None:
-    """Log method, path, status, duration, key and bulk payment id; never a body or header.
+    """Log one INFO line: method, quoted path, status, error code (if any), duration in ms.
 
-    The path is written with ``repr`` so URL text cannot forge fields or lines. A malformed key
-    is logged as ``None`` so untrusted text never reaches the log.
+    Never a body or a header. The path is the ASGI path as received
+    (``request.scope["path"]``), written with ``repr`` so URL text cannot forge fields or lines.
+    The error code is the contract ``Error`` code of a non-2xx response; ``None`` for a 2xx.
     """
-    key = request.headers.get(IDEMPOTENCY_KEY_HEADER)
-    if key is not None and not re.fullmatch(IDEMPOTENCY_KEY_PATTERN, key):
-        key = None
-    outcome = {
-        "method": request.method,
-        # The ASGI path as received; ``request.url.path`` would drop tab, CR and LF.
-        "path": str(request.scope["path"]),
-        "status": status,
-        "duration_ms": (time.perf_counter() - started) * 1000,
-        "idempotency_key": key,
-        "bulk_payment_id": getattr(request.state, "bulk_payment_id", None),
-    }
     request_logger.info(
-        "%(method)s %(path)r %(status)d %(duration_ms).1fms "
-        "idempotency_key=%(idempotency_key)s bulk_payment_id=%(bulk_payment_id)s",
-        outcome,
-        extra=outcome,
+        "%s %r %d error_code=%s %.1fms",
+        request.method,
+        str(request.scope["path"]),
+        status,
+        getattr(request.state, "error_code", None),
+        (time.perf_counter() - started) * 1000,
     )
 
 

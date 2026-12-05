@@ -1,6 +1,6 @@
-"""Scenario `hotspot` - PRD NFR-6 hot spot: 50 concurrent clients paying from the same payer.
+"""Scenario `hotspot` - hot spot: 50 concurrent clients paying from the same payer.
 
-Load profile (set by loadtests/run.sh from the environment; defaults = the NFR-6 run):
+Load profile (set by loadtests/run.sh from the environment; defaults = the full run):
 - ``LOAD_USERS`` users (default 50), each paced with ``constant_throughput(LOAD_USER_RPS)``
   (default 4 req/s per user, 200 req/s offered). Every request locks the same payer row, so the
   service serialises them; when it cannot keep up, users simply send back to back (maximum
@@ -15,7 +15,7 @@ $1,000,000,000.00, so requests stay 201) to 10 distinct firms out of 20 hot paye
 overlapping sets of rows, the case where locking in request order instead of key order would
 deadlock. Amounts $0.01..$100.00.
 
-Thresholds (NFR-6): p99 <= 2 s; failures < 0.1 % (5xx including 503 lock or pool timeouts,
+Thresholds: p99 <= 2 s; failures < 0.1 % (5xx including 503 lock or pool timeouts,
 client timeouts). "No deadlock" and "no invariant broken" are checked after the run by
 loadtests/check_invariants.sh (database log and invariants).
 """

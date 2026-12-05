@@ -9,6 +9,5 @@
 .coverage
 htmlcov
 mutants
-ai-logs
-vendor
 docs
+loadtests/results

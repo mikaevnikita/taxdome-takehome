@@ -1,80 +1,230 @@
 # Architecture
 
-Status: accepted by owner, 2026-12-04; condensed at release.
+API contract: [`api/openapi.yaml`](../api/openapi.yaml). Decisions:
+[ADR 0001 — locking and transaction order](adr/0001-locking-and-transaction-order.md),
+[ADR 0002 — payments as the movement record](adr/0002-payments-as-movement-record.md),
+[ADR 0003 — mandatory idempotency key](adr/0003-mandatory-idempotency-key.md).
 
 ## 1. Overview
-Python 3.13, FastAPI + Uvicorn, SQLAlchemy 2.0 Core + psycopg 3, Alembic, PostgreSQL 17. See [PRD](PRD.md), [`api/openapi.yaml`](../api/openapi.yaml),
-[README](../README.md), ADRs: [locking](adr/0001-locking-and-transaction-order.md), [ledger](adr/0002-ledger-schema.md), [idempotency key](adr/0003-mandatory-idempotency-key.md).
+`POST /v1/bulk-payments` takes several payments from one payer firm. If the payer's balance covers
+all of them, the service records the payments, debits the payer, credits every payee and answers
+201; otherwise it denies the whole request with 422 and moves no money. The service runs as several
+load-balanced instances over one PostgreSQL database.
+
+Stack: Python 3.13, FastAPI + Uvicorn, SQLAlchemy 2.0 Core + psycopg 3, Alembic, PostgreSQL 17.
 
 ## 2. Package layout
 | Package (`src/firm_payments/`) | Contains | May import |
 |---|---|---|
-| `domain` | `Money`, `parse_amount`, `Firm`, `plan_transfer`, domain errors | stdlib only |
+| `domain` | `Money`, `parse_amount`, `Firm`, `PaymentOrder`, `plan_transfer`, domain errors | stdlib only |
 | `application` | `MakeBulkPayment` use case, DTOs, ports (`UnitOfWork`, repositories) | `domain` |
-| `infrastructure` | config, engine, tables, SQL repositories, `SqlUnitOfWork`, `reconcile` | inner layers, SQLAlchemy, psycopg |
-| `interface` | routes, Pydantic schemas, error mapping | inner layers, FastAPI, Pydantic |
+| `infrastructure` | config, engine, tables, SQL repositories, `SqlUnitOfWork` | inner layers, SQLAlchemy, psycopg |
+| `interface` | routes, Pydantic schemas, error mapping, request log line | inner layers, FastAPI, Pydantic |
 
-`main.py` is the composition root; import-linter enforces the table; `interface` and `infrastructure` never import each other.
+`main.py` is the composition root. import-linter enforces the table (`make gate`); `interface` and
+`infrastructure` never import each other.
 
 ## 3. Domain rules
-Amounts match `^(0|[1-9][0-9]*)(\.[0-9]{1,2})?$` (ASCII) and become integer cents (bounds: section 5);
-at most 1000 payments per request. `plan_transfer` checks, first failure wins: unknown firm, self
-payment, insufficient funds, payee balance over the limit.
+- Amounts are JSON strings matching `^(0|[1-9][0-9]*)(\.[0-9]{1,2})?$` (ASCII digits) and become
+  integer cents, 1 ≤ cents ≤ 100 000 000 000; at most 1000 payments per request.
+- `plan_transfer` decides on the locked firms; the first failure wins: unknown firm, self payment,
+  insufficient funds, payee balance over `MAX_BALANCE_CENTS` (9 000 000 000 000 000 000).
+- **Same request** (for idempotency): the tuple of `PaymentOrder` value objects (payee uuid, amount
+  in cents, description, in request order) equals the stored one. `PaymentOrder` is a frozen
+  dataclass, so this is plain value equality. The payer and the key are equal by construction
+  (they select the stored request).
 
 ## 4. Use case
-`MakeBulkPayment.execute` = one unit of work (section 6). Request hash: SHA-256 of canonical JSON of the parsed request (`"300"` equals `"300.00"`). Denials are stored like successes.
+`MakeBulkPayment.execute(command) -> Outcome` is one unit of work (section 6). `Outcome` is a
+`BulkPaymentResult` (201) or a `Denial` (422). Other results are exceptions:
+`IdempotencyConflict` (409) and `ServiceBusy` (503). A denial for an unknown payer is returned
+without being stored.
 
 ## 5. Database schema
-Migration `0001`. Money is `BIGINT` cents; ids are `BIGINT GENERATED ALWAYS AS IDENTITY`.
+One migration, `0001`. Money is `BIGINT` cents.
 
-| Table | Key columns | Constraints |
-|---|---|---|
-| `firms` | `id`, `name`, `balance_cents`, `uuid` (`UUID UNIQUE`), `opening_balance_cents` | both balances `BETWEEN 0 AND 9000000000000000000` |
-| `idempotency_keys` | `key` (PK), `request_hash`, `outcome` (`JSONB`, NULL until stored), `created_at` | `key ~ '^[A-Za-z0-9_-]{1,64}$'` |
-| `bulk_payments` | `id`, `uuid` (UNIQUE), `payer_firm_id`, `total_cents`, `idempotency_key` (UNIQUE, FK), `created_at` | `total_cents > 0` |
-| `payments` | `id`, `payer_firm_id`, `payee_firm_id`, `amount_cents`, `description`, `bulk_payment_id`, `created_at` | amount `BETWEEN 1 AND 100000000000`; description 1..500 chars; `payer_firm_id <> payee_firm_id` |
-| `ledger_entries` | `id`, `bulk_payment_id`, `firm_id`, `payment_id` (NULL for the debit), `amount_cents` (signed), `created_at` | `amount_cents <> 0` |
+`firms` and `payments` are the tables given by the task, changed only compatibly: 64-bit integers,
+native `UUID`, `CHECK` constraints. The task's sample `INSERT` (`scripts/seed_sample.sql`) runs
+unchanged, hence `GENERATED BY DEFAULT` identities.
 
-FKs: every `*firm_id`, `bulk_payment_id`, `payment_id` and `idempotency_key` column. Indexes: `payments(bulk_payment_id)`,
-`ledger_entries(bulk_payment_id)`, `ledger_entries(firm_id)`. A bulk payment is one ledger transaction: −total for the
-payer, +amount per payment, sum zero. Append-only: trigger `ledger_entries_no_update_delete` rejects UPDATE and DELETE.
-Grants to the service role `app` (owns no table): `SELECT, UPDATE` on `firms`; `SELECT, INSERT, UPDATE` on
-`idempotency_keys`; `SELECT, INSERT` on `bulk_payments`, `payments`, `ledger_entries`. `autotest_reader`: `SELECT` only.
-Roles come from `scripts/db-init/01-roles.sh`; migrations run as the DB owner. `make reconcile` checks balance =
-opening + Σ entries per firm, each bulk payment sums to 0 with debit = −total, and Σ balances is conserved.
+```sql
+CREATE TABLE firms (
+    id            BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    name          TEXT   NOT NULL,
+    balance_cents BIGINT NOT NULL CHECK (balance_cents >= 0),
+    uuid          UUID   NOT NULL UNIQUE
+);
+
+CREATE TABLE payments (
+    id            BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    payer_firm_id BIGINT NOT NULL REFERENCES firms (id),
+    payee_firm_id BIGINT NOT NULL REFERENCES firms (id),
+    amount_cents  BIGINT NOT NULL CHECK (amount_cents > 0),
+    description   TEXT   NOT NULL,
+    CHECK (payer_firm_id <> payee_firm_id)
+);
+
+CREATE TABLE payment_requests (
+    id              BIGINT      GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    payer_firm_id   BIGINT      NOT NULL REFERENCES firms (id),
+    idempotency_key TEXT        NOT NULL CHECK (idempotency_key ~ '^[A-Za-z0-9_-]{1,64}$'),
+    kind            TEXT        NOT NULL CHECK (kind = 'bulk'),
+    request         JSONB       NOT NULL,
+    status_code     SMALLINT    NOT NULL CHECK (status_code IN (201, 422)),
+    response        JSONB       NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (payer_firm_id, idempotency_key)
+);
+
+CREATE TABLE payment_request_payments (
+    payment_id         BIGINT PRIMARY KEY REFERENCES payments (id),
+    payment_request_id BIGINT NOT NULL REFERENCES payment_requests (id)
+);
+CREATE INDEX payment_request_payments_request_idx
+    ON payment_request_payments (payment_request_id);
+```
+
+- `payment_requests.request` is the normalised request:
+  `{"payments": [{"payee_firm_uuid": "…", "amount_cents": 30000, "description": "…"}, …]}` in
+  request order. `response` is the exact response body that was sent (201 result or 422 error body).
+- `payment_request_payments`: one request, many payments; a payment belongs to one request.
+- Upper bounds (amount ≤ 1e11 cents, balance ≤ `MAX_BALANCE_CENTS`, description 1–500 characters)
+  are enforced in code, not by `CHECK`, so that other writers of the shared tables are not broken.
+  `BIGINT` overflow is impossible within these bounds.
+- No indexes beyond keys and the link index: the service never reads `payments` by firm.
+- Grants to the service role `app` (owns no table): `SELECT, UPDATE` on `firms`; `SELECT, INSERT`
+  on `payments`, `payment_requests`, `payment_request_payments`, so the service can never update or
+  delete payments and requests. `autotest_reader`: `SELECT` only. Roles come from
+  `scripts/db-init/01-roles.sh`; migrations run as the database owner.
 
 ## 6. Transaction, locking and timeouts
-One request = one transaction, READ COMMITTED + explicit row locks; validation happens before it.
-1. Claim: `INSERT INTO idempotency_keys ... ON CONFLICT (key) DO NOTHING RETURNING key` (waits for
-   a concurrent holder). No row: other hash → 409, same hash → stored outcome; nothing written.
-2. Lock firms in one statement, primary-key order:
-   `SELECT id, uuid, balance_cents FROM firms WHERE uuid IN (...) ORDER BY id FOR UPDATE`.
-3. Decide with `plan_transfer` on the locked rows.
-4. If accepted: one `UPDATE firms ... FROM unnest(:ids, :cents)`, then multi-row inserts into
-   `bulk_payments`, `payments` (`RETURNING id`), `ledger_entries`.
-5. `UPDATE idempotency_keys SET outcome = ...` (denials too), commit, then respond.
+One request = one transaction, READ COMMITTED + explicit row locks. Parsing and validation happen
+before it (a 400 never opens a transaction).
 
-One key, then firm rows in ascending id: A→B and B→A cannot deadlock. Per connection: `lock_timeout=2s`,
-`statement_timeout=5s`, `idle_in_transaction_session_timeout=10s`. Pool per instance: `pool_size=DB_POOL_SIZE` (10),
-`max_overflow=0`, `pool_timeout=2s`, `pool_pre_ping`, `hide_parameters`. The sync use case runs in Starlette's thread
-pool, 4 threads per instance. Lock/statement timeout, deadlock, pool timeout or lost connection → 503, rollback, key free.
+1. **Lock firms** in one statement, primary-key order:
+   `SELECT id, uuid, balance_cents FROM firms WHERE uuid = ANY(:uuids) ORDER BY id FOR UPDATE`.
+2. **Payer unknown** → `Denial(unknown_firm)`; nothing is stored (no payer to store it for).
+3. **Look up the key** under the payer's lock:
+   `SELECT request, status_code, response FROM payment_requests WHERE payer_firm_id = :payer AND idempotency_key = :key`.
+   - Found, same request (section 3) → return the stored status and body; write nothing.
+   - Found, different request → `IdempotencyConflict` (409); write nothing.
+4. **Decide** with `plan_transfer` on the locked rows.
+5. **Write**:
+   - accepted: `UPDATE firms … FROM unnest(:ids, :cents)`; insert `payments` (`RETURNING id`, request
+     order); insert `payment_requests` with status 201 and the response; insert
+     `payment_request_payments`;
+   - denied: insert `payment_requests` with status 422 and the error body.
+6. **Commit**, then respond.
+
+Why the payer lock is enough for idempotency: every request with a given (payer, key) locks the
+payer row first, so they run one after another; the second one sees the committed request in
+step 3 (READ COMMITTED takes a new snapshot per statement). `UNIQUE (payer_firm_id,
+idempotency_key)` is the database backstop. Concurrent identical requests therefore all get the
+same 201.
+
+Deadlocks: all firm rows of a request are locked in one statement in id order, so A→B and B→A
+cannot deadlock. Per connection: `lock_timeout=2s`, `statement_timeout=5s`,
+`idle_in_transaction_session_timeout=10s`. Pool per instance: `pool_size=DB_POOL_SIZE` (10),
+`max_overflow=0`, `pool_timeout=2s`, `pool_pre_ping`, `hide_parameters`. The synchronous use case
+runs in Starlette's thread pool, 4 threads per instance. Lock or statement timeout, deadlock, pool
+timeout or lost connection → 503 `service_busy`, rollback, nothing stored (a retry with the same key
+is processed as new).
 
 ## 7. HTTP errors
 Body `{"error": {"code", "message", "details"}}`, `details` only on 400; never tracebacks or SQL.
-- 400 `invalid_request`: key header, content type, body > 1 MiB, duplicate JSON key, schema, amount, description.
-- 409 `idempotency_key_conflict`: key reused with another request.
-- 422 `unknown_firm` / `self_payment` / `insufficient_funds` / `balance_limit_exceeded` (also on replay).
-- 404 `not_found`, 405 `method_not_allowed` (keeps `Allow`); 500 `internal_error`, logged once.
-- 503 `service_busy` with `Retry-After: 1` (section 6); `GET /health` answers 503 when the DB is unreachable.
+- 400 `invalid_request`: key header, content type, body > 1 MiB, duplicate JSON key, schema,
+  amount, description.
+- 409 `idempotency_key_conflict`: the payer already used the key for a different request.
+- 422 `unknown_firm` / `self_payment` / `insufficient_funds` / `balance_limit_exceeded` (also on
+  replay, from the stored body).
+- 404 `not_found`, 405 `method_not_allowed` (with `Allow`); 500 `internal_error`, logged once.
+- 503 `service_busy` with `Retry-After: 1`; `GET /health` answers 503 when the database is
+  unreachable.
+
+Log: one line per request — method, quoted path, status, error code (if any), duration in ms;
+never the body.
 
 ## 8. Configuration
 `DATABASE_URL` is required, no default. Optional: `DB_POOL_SIZE` (10), `LOG_LEVEL` (INFO).
 
-## 9. Local setup and tests
-`docker-compose.yml`: `db`, `app`, `dev`. Tests use a separate database `firm_payments_test`.
+## 9. Environments
+- Local (`docker-compose.yml`): `db`, `app`, `dev`. Tests use a separate database
+  `firm_payments_test`.
+- Autotests (`make autotest-up`): `db`, `app`, `app2` behind nginx on port 8080 (upstream
+  `keepalive_timeout 4s`, below Uvicorn's 5 s).
+- Load tests (`loadtests/docker-compose.load.yml`): nginx → 3 app instances (1 CPU each) →
+  PostgreSQL 17, 10 000 seeded firms. Every run ends with the balance check (section 10).
 
-## 10. Autotest topology
-`make autotest-up`: `db`, `app`, `app2` behind nginx on port 8080 (upstream `keepalive_timeout 4s`).
+## 10. Testing
+Thresholds: domain 100 % line and branch coverage and mutation score ≥ 60 % (`make gate`,
+`make mutation`). Other layers are covered by integration tests against the real database, API
+tests and black-box autotests, one test per behaviour at the lowest layer that can show it.
 
-## 11. Load-test topology
-`loadtests/docker-compose.load.yml`: nginx → 3 app instances (1 CPU each) → PostgreSQL 17.
+**Balance check** (integration tests, autotests, load runs): starting balances are known from the
+test's own fixture or the seed; afterwards for every firm `balance = start + Σ received − Σ paid`
+over `payments`, no balance is negative, and the sum of all balances is unchanged.
+
+### Unit — domain (`tests/unit/domain/`)
+| Test | Cases |
+|---|---|
+| `parse_amount` accepts | `"300"`, `"5800.5"`, `"1200.75"`, `"0.01"`, `"0.50"`, max `"1000000000.00"` → cents |
+| `parse_amount` rejects | `"0"`, `"0.00"`, `"-1"`, `"+1"`, `"1e3"`, `" 1"`, `"1.234"`, `"1."`, `".5"`, `"01"`, `"١٢"`, `""`, over max |
+| `Money` formatting | two decimals out (`30000` → `"300.00"`, `1` → `"0.01"`) |
+| `plan_transfer` accepts | sufficient; exactly the balance (payer → 0); several payments to one payee credited with their sum; new balances sorted by id |
+| `plan_transfer` denies | 1 cent short; unknown payer; unknown payee; self payment; payee over the limit; first failure wins when several apply |
+
+### Unit — application and interface (`tests/unit/`)
+| Test | Cases |
+|---|---|
+| `parse_command` rejects (one table) | not JSON, not an object, missing / `null` / wrong-typed / unknown field (top level and payment), amount as number / boolean / `null`, malformed UUID, empty list, 1001 payments, description empty / whitespace-only / 501 chars, body > 1 MiB, duplicate JSON key, missing / malformed `Idempotency-Key` |
+| `denial_for` | each business error → its code and fixed message |
+
+### Integration — real database (`tests/integration/`, every test with a timeout)
+The use case runs through `SqlUnitOfWork` on the test database.
+| Test |
+|---|
+| Sample from the task → 201; three payments, one request row (status 201) linked to them; balances as in the task |
+| Insufficient funds → 422 stored in `payment_requests`; no payment; balances unchanged |
+| Last payment's payee unknown → 422 stored, no payment, no balance change; unknown payer → 422, nothing stored |
+| A failure after the first writes (injected by wrapping the real payment repository) rolls everything back |
+| Repeat with the same key and the same content written differently (`"300"` vs `"300.00"`) → the stored 201 body; money moved once |
+| 422 for insufficient funds, then the payer is topped up, then the same request again → the stored 422; no money moves |
+| Same key, different content (amount, payee, description, one payment fewer, swapped order) → 409; nothing changes |
+| Same key used by payer A and then by payer B → B's request is processed as new |
+| 50 concurrent requests of $100 from a payer with $1,000, own keys → exactly 10 × 201, 40 × 422; balance check |
+| Concurrent A→B and B→A requests → all finish with 201 or 422 within the timeout; balance check |
+| 10 concurrent identical requests with one key → one set of payments; all get the same 201 body |
+
+### API — app with the real database (`tests/api/`, one case per outcome)
+| Test |
+|---|
+| Sample request → 201, body conforms to the contract (amounts with two decimals, total, payments in order) |
+| Insufficient funds → 422 `insufficient_funds` error body |
+| Invalid body → 400 `invalid_request` with `details` |
+| Missing `Idempotency-Key` → 400 naming the header |
+| Conflicting repeat → 409 `idempotency_key_conflict` |
+| Forced internal error and forced database error → 500 `internal_error`, no traceback, SQL or driver text |
+| Lock timeout on a payer held by another transaction → 503 `service_busy` with `Retry-After`, key not stored |
+| Unknown path → 404 `not_found`; wrong method → 405 `method_not_allowed` with `Allow` |
+| `GET /health` → 200 `ok`; database check fails → 503 `service_busy` |
+
+### Autotests — black box, two instances behind nginx (`autotests/`)
+| Scenario |
+|---|
+| Sample request from the task → 201 and the balances from the task |
+| Insufficient funds → 422, balances unchanged |
+| Invalid request → 400 |
+| No `Idempotency-Key` → 400 |
+| 50 concurrent requests from one payer over both instances → 10 × 201; balance check |
+| Repeat with the same key and content → same 201, money moved once |
+| Same key, different content → 409 |
+| Concurrent identical requests with one key over both instances → money moved once, same 201 everywhere |
+
+### Load (`loadtests/`)
+Scenarios `steady` (300 req/s with 10 payments each; p95 ≤ 150 ms, p99 ≤ 400 ms, < 0.1 % 5xx and
+timeouts) and `hotspot` (50 users on one payer; p99 ≤ 2 s, no deadlock), each followed by the
+balance check against the seeded balances. 422 and 409 are not failures.
+
+### Not tested on purpose
+Schema catalog and constraint semantics, grants, migrations round trip, settings parsing, log line
+format, seed: PostgreSQL or framework behaviour, or verified by running the service.

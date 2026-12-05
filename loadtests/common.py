@@ -3,14 +3,14 @@
 - The seeded firms (loadtests/seed.sql): firm ``n`` in 1..10000 has uuid
   ``md5("loadtest-firm-<n>")`` read as a UUID, so no database access is needed here.
 - ``post_bulk_payment`` sends one request and classifies the response: 201, 422 and 409 are
-  expected outcomes (PRD NFR-6: "422 and 409 are not failures"); every other status (400, 5xx
+  expected outcomes (422 and 409 are not failures); every other status (400, 5xx
   including 503 ``service_busy``) and every timeout or connection error is a failure.
 - The outcome of every request sent with a fresh key is kept per process and written at the
   end of the test to ``<LOAD_CLIENT_DIR>/outcomes-<pid>.tsv`` (``key<TAB>status``); the
   invariant check compares it with the database (a 201 must be committed; a 5xx or 4xx other
   than 422 must have left nothing). Status ``0`` = timeout or connection error, ``-1`` = still
   in flight when the test stopped; both are ambiguous and only counted.
-- ``register_thresholds`` encodes the NFR-6 targets: when Locust quits, the aggregated stats
+- ``register_thresholds`` encodes the performance targets: when Locust quits, the aggregated stats
   are compared with the targets, a ``summary.json`` is written to ``LOAD_OUT_DIR`` and the
   process exit code is set to 1 if any target is missed.
 """
@@ -33,16 +33,16 @@ logger = logging.getLogger("loadtests")
 
 ENDPOINT: Final = "/v1/bulk-payments"
 FIRM_COUNT: Final = 10_000
-"""Number of seeded firms (PRD NFR-6); ids 1..FIRM_COUNT."""
+"""Number of seeded firms; ids 1..FIRM_COUNT."""
 HOT_PAYER: Final = 5_000
 """The hot-spot payer (seeded with $1,000,000,000.00)."""
 HOT_PAYEES: Final = (*range(4_990, 5_000), *range(5_001, 5_011))
 """The 20 hot-spot payees, ids on both sides of the payer, so lock sets overlap in both orders."""
 PAYMENTS_PER_REQUEST: Final = 10
-"""PRD NFR-6: 10 payments per request."""
+"""10 payments per request."""
 
 EXPECTED_STATUSES: Final = frozenset({201, 409, 422})
-"""Not failures (PRD NFR-6). Everything else is."""
+"""Not failures. Everything else is."""
 STATUS_IN_FLIGHT: Final = -1
 """Recorded before sending; replaced by the real status (0 = timeout / connection error)."""
 
@@ -125,7 +125,7 @@ def post_bulk_payment(
     """POST one bulk payment and record it in Locust's stats under ``name``.
 
     A fresh key (``replay_of`` is None) is recorded in the per-process outcome table. For a
-    replay, the response must equal ``replay_of`` (same status and same body, FR-12), otherwise
+    replay, the response must equal ``replay_of`` (same status and same body), otherwise
     the request is a failure.
     """
     if replay_of is None:
@@ -162,7 +162,7 @@ def _write_outcomes(**_kwargs: Any) -> None:
 
 @dataclass(frozen=True, slots=True)
 class Targets:
-    """NFR-6 targets of one scenario; ``None`` = not a target of this scenario."""
+    """Performance targets of one scenario; ``None`` = not a target of this scenario."""
 
     scenario: str
     p95_ms: float | None

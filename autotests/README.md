@@ -1,36 +1,63 @@
-# Acceptance autotests (black box)
+# Autotests (black box)
 
-Black-box tests of the acceptance criteria in [`docs/PRD.md`](../docs/PRD.md). They call the
-running service only through its HTTP API at `BASE_URL`: nginx, round robin over two app
-instances (`app`, `app2`). They never import the service's code. The API has no read endpoints,
-so balances, payments, ledger entries and stored keys are checked with read-only queries as
-`autotest_reader`, a role with `SELECT` only. Stack: pytest + httpx, psycopg for the queries.
+Black-box tests of the running service: one test per scenario of
+[`docs/architecture.md`](../docs/architecture.md) section 10, *Autotests*. They call the service
+only through its HTTP API at `BASE_URL`: nginx, round robin over two app instances (`app`,
+`app2`). They never import the service's code. The API has no read endpoints, so balances,
+payments and stored requests are checked with read-only queries as `autotest_reader`, a role with
+`SELECT` only. Stack: pytest, httpx, psycopg, pytest-timeout (the `dev` dependency group in
+`pyproject.toml`, installed in the `dev` container).
+
+## What is checked
+
+| Scenario | Test |
+|---|---|
+| Sample request from the task → 201 and the balances from the task | `test_sample_request.py` |
+| Insufficient funds → 422, balances unchanged | `test_insufficient_funds.py` |
+| Invalid request → 400 | `test_invalid_request.py` |
+| No `Idempotency-Key` → 400 | `test_missing_idempotency_key.py` |
+| 50 concurrent requests from one payer over both instances → 10 × 201; balance check | `test_concurrent_requests_from_one_payer.py` |
+| Repeat with the same key and content → same 201, money moved once | `test_repeat_with_same_key.py` |
+| Same key, different content → 409 | `test_same_key_different_content.py` |
+| Concurrent identical requests with one key over both instances → money moved once, same 201 everywhere | `test_concurrent_identical_requests.py` |
+
+Every response is checked exactly: status, `Content-Type: application/json` and the whole body
+(201 `BulkPaymentResult` with the exact key set, integer ids and two-decimal amounts; `Error`
+bodies with their code, fixed message and, for 400, exactly one detail). The concurrent tests
+send real parallel requests through nginx with a `ThreadPoolExecutor`, a per-future wait limit
+and a `pytest.mark.timeout`.
+
+## Balance check
+
+Used by the money-moving tests (`docs/architecture.md` section 10): for every firm of the test,
+`balance = start + Σ received − Σ paid` over `payments`, no balance is negative, and the sum of
+their balances is unchanged. Starting balances come from `autotests/fixtures.sql`, which inserts
+no payments, so every payment counted was made by the service.
 
 ## How to run
 
 ```sh
-make autotest-up     # docker compose down -v; db + app + app2 + nginx; migrate; load autotests/fixtures.sql
-make autotest        # uv run pytest autotests -q -p no:cacheprovider, in the dev container
-make autotest-down   # docker compose down -v
+make autotest-up && make autotest && make autotest-down
 ```
 
-Run `make autotest-up` before every `make autotest`: tests that move money expect the fixture
-firms' starting balances. Both variables are required; the `dev` container sets them:
-`BASE_URL=http://nginx:8080` and
-`AUTOTEST_DB_URL=postgresql://autotest_reader:<password>@db:5432/firm_payments`
-(from the host: `localhost:8080` and `localhost:5432`; password in `scripts/local-dev.env`, local dev only).
+- `make autotest-up`: `docker compose down -v`; db, app, app2 and nginx; migrations; loads
+  `autotests/fixtures.sql` as the database owner.
+- `make autotest`: `uv run pytest autotests -q -p no:cacheprovider` in the `dev` container.
+- `make autotest-down`: `docker compose down -v`.
 
-## What is checked
+Run `make autotest-up` before every `make autotest`. The service cannot create firms and the
+autotest role cannot write, so every test uses its own firms from `autotests/fixtures.sql` and
+first checks they are at their starting balances; a second run on the same database fails that
+check with a message asking for a fresh `make autotest-up`. The tests do not depend on each other
+or on their order.
 
-- **Task sample** (AC-1): the request from the task gives the expected balances.
-- **Funds** (AC-2, AC-3): one cent short denies the whole request; the exact balance is accepted.
-- **Amounts and validation** (AC-4 … AC-6a): amounts stored as exact cents; one representative invalid amount string and JSON number, a non-JSON body, a body over 1 MiB through nginx and a missing `Idempotency-Key` get 400 and change nothing. The full validation tables are in the unit and API tests (`tests/`).
-- **Business denials** (AC-7 … AC-9, AC-13): unknown firm, self-payment and a payee over the balance limit get 422; an unknown last payee records nothing from the request.
-- **Concurrency** (AC-10, AC-11): parallel requests from one payer never overdraw it; payments in opposite directions all finish.
-- **Idempotency across instances** (AC-14 … AC-14b): a replay returns the first answer, the same key with another body gets 409, parallel requests with one key move money once.
-- **Ledger** (AC-12): every firm and ledger transaction reconciles after a history of requests.
-- **Errors and operability** (AC-15, AC-16): deeply nested JSON, an unknown path (404) and a wrong method (405) get the stable error body without internals; every instance reports healthy.
+## Environment variables
 
-## Last run
+Both are required; the `dev` container sets them (`docker-compose.yml`).
 
-2026-12-04, commit `94a686d`: **PASS**, 24 passed, 0 failed.
+| Variable | Inside the compose network (`make autotest`) | From the host |
+|---|---|---|
+| `BASE_URL` | `http://nginx:8080` | `http://localhost:8080` |
+| `AUTOTEST_DB_URL` | `postgresql://autotest_reader:<password>@db:5432/firm_payments` | same with `localhost:5432` |
+
+The password is `AUTOTEST_DB_PASSWORD` in `scripts/local-dev.env` (local development only).

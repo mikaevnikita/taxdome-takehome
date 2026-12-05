@@ -1,11 +1,10 @@
 openapi: 3.1.0
 info:
   title: Firm Payments
-  version: 1.0.0
+  version: 2.0.0
   description: |
     Bulk payments between firms on the platform. One request debits one paying firm and credits
-    one or more receiving firms, all or nothing. Requirements: docs/PRD.md. Design:
-    docs/architecture.md.
+    one or more receiving firms, all or nothing. Design: docs/architecture.md.
 
     Money amounts are strings in US dollars with at most two decimals on input
     (`^(0|[1-9][0-9]*)(\.[0-9]{1,2})?$`, greater than zero, at most 1000000000.00) and always
@@ -14,10 +13,15 @@ info:
     Unknown fields are rejected everywhere. JSON numbers, booleans and `null` are never accepted
     where a string is expected. Request body at most 1 MiB.
 
-    Every request to `POST /v1/bulk-payments` must carry an `Idempotency-Key` header. The first
-    request with a key is processed; later requests with the same key and the same (parsed) body
-    get the stored response (201 or 422) without moving money again; the same key with a
-    different body gets 409. Requests rejected with 400, 503 or 500 do not consume the key.
+    Every request to `POST /v1/bulk-payments` must carry an `Idempotency-Key` header. A key is
+    scoped to the paying firm. The first request of a payer with a key is processed and its
+    outcome (201 or 422 with the exact body) is stored. A later request of the same payer with
+    the same key and the same content (same payments in the same order: payee, amount in cents
+    so `"300"` equals `"300.00"`, description) gets the stored response without moving money
+    again, even if the payer's balance has changed since: after a stored 422 the client sends a
+    new request with a new key. The same key with different content gets 409. Requests answered
+    with 400, 503 or 500, and a 422 for an unknown paying firm, are not stored and do not
+    consume the key.
 
     Every error response, including a path that does not exist (404 `not_found`) and a method a
     path does not support (405 `method_not_allowed`, with the `Allow` header), has the `Error`
@@ -55,13 +59,14 @@ paths:
                   description: Bookkeeping cleanup, 3 clients
       responses:
         '201':
-          description: All payments made; balances and ledger updated in one transaction.
+          description: |
+            All payments made; payments recorded, payer debited and payees credited in one
+            transaction. A repeat with the same key and content gets this body again.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/BulkPaymentResult'
               example:
-                bulk_payment_id: 0b6f3c1e-5d2a-4f8b-9c71-2e4d6a8f1b30
                 payer_firm_uuid: 3f1c9a2e-7b4d-4c1e-9a55-2d8e6f0b7c41
                 total: '13251.25'
                 payments:
@@ -77,7 +82,6 @@ paths:
                     payee_firm_uuid: 8b2e4c71-0d3a-4f6e-b1c9-5a7d2e9f4c10
                     amount: '1200.75'
                     description: Bookkeeping cleanup, 3 clients
-                created_at: '2026-12-04T10:15:30.123456Z'
         '400':
           description: |
             The request is malformed or invalid (JSON syntax, content type, missing / null /
@@ -96,7 +100,7 @@ paths:
                     - field: payments[1].amount
                       issue: must be a string of dollars with at most two decimals, greater than zero
         '409':
-          description: The Idempotency-Key was already used with a different request body. Nothing changes.
+          description: This paying firm already used the Idempotency-Key for a request with different content. Nothing changes.
           content:
             application/json:
               schema:
@@ -110,7 +114,9 @@ paths:
             Denied by a business rule; nothing changes. Codes: `insufficient_funds` (payer balance
             below the total), `unknown_firm` (payer or a payee does not exist), `self_payment` (a
             payee is the payer), `balance_limit_exceeded` (a payee's balance would exceed the
-            limit). The outcome is stored under the Idempotency-Key and replayed.
+            limit). The outcome is stored under the payer and Idempotency-Key and replayed for a
+            repeat with the same content, even after the payer's balance changed; a denial for an
+            unknown paying firm is not stored.
           content:
             application/json:
               schema:
@@ -120,7 +126,7 @@ paths:
                   code: insufficient_funds
                   message: The paying firm does not have enough funds for all payments in the request.
         '503':
-          description: Busy (lock wait or pool timeout). Nothing changes; the key is not consumed. Retry with the same key.
+          description: Busy (lock or statement timeout, deadlock, pool timeout, database unreachable). Nothing changes; the key is not consumed. Retry with the same key.
           headers:
             Retry-After:
               schema:
@@ -167,7 +173,7 @@ components:
       name: Idempotency-Key
       in: header
       required: true
-      description: Client-chosen key, unique per intended bulk payment; reuse it only to retry that payment. A UUID fits.
+      description: Client-chosen key, unique per paying firm and intended bulk payment; reuse it only to retry that exact payment. A UUID fits.
       schema:
         type: string
         pattern: '^[A-Za-z0-9_-]{1,64}$'
@@ -271,7 +277,7 @@ components:
         id:
           type: integer
           format: int64
-          description: Identifier of the stored payment.
+          description: Identifier of the stored payment (`payments.id`).
         payee_firm_uuid:
           $ref: '#/components/schemas/Uuid'
         amount:
@@ -282,10 +288,8 @@ components:
     BulkPaymentResult:
       type: object
       additionalProperties: false
-      required: [bulk_payment_id, payer_firm_uuid, total, payments, created_at]
+      required: [payer_firm_uuid, total, payments]
       properties:
-        bulk_payment_id:
-          $ref: '#/components/schemas/Uuid'
         payer_firm_uuid:
           $ref: '#/components/schemas/Uuid'
         total:
@@ -295,9 +299,6 @@ components:
           description: In request order.
           items:
             $ref: '#/components/schemas/PaymentOut'
-        created_at:
-          type: string
-          format: date-time
 
     ErrorDetail:
       type: object

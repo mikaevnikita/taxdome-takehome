@@ -7,8 +7,8 @@ from sqlalchemy import Connection, Engine, RootTransaction
 
 from firm_payments.infrastructure.repositories import (
     SqlFirmRepository,
-    SqlIdempotencyRepository,
-    SqlTransferRepository,
+    SqlPaymentRepository,
+    SqlPaymentRequestRepository,
     service_busy_on_database_contention,
 )
 
@@ -19,8 +19,8 @@ class SqlUnitOfWork:
     _connection: Connection
     _transaction: RootTransaction
     _firms: SqlFirmRepository
-    _transfers: SqlTransferRepository
-    _idempotency: SqlIdempotencyRepository
+    _payments: SqlPaymentRepository
+    _requests: SqlPaymentRequestRepository
 
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
@@ -30,12 +30,12 @@ class SqlUnitOfWork:
         return self._firms
 
     @property
-    def transfers(self) -> SqlTransferRepository:
-        return self._transfers
+    def payments(self) -> SqlPaymentRepository:
+        return self._payments
 
     @property
-    def idempotency(self) -> SqlIdempotencyRepository:
-        return self._idempotency
+    def requests(self) -> SqlPaymentRequestRepository:
+        return self._requests
 
     def __enter__(self) -> Self:
         """Raises ``ServiceBusy`` if no pooled connection is free or the database is down."""
@@ -43,8 +43,8 @@ class SqlUnitOfWork:
             self._connection = self._engine.connect()
         self._transaction = self._connection.begin()
         self._firms = SqlFirmRepository(self._connection)
-        self._transfers = SqlTransferRepository(self._connection, self._firms)
-        self._idempotency = SqlIdempotencyRepository(self._connection)
+        self._payments = SqlPaymentRepository(self._connection, self._firms)
+        self._requests = SqlPaymentRequestRepository(self._connection)
         return self
 
     def __exit__(

@@ -4,11 +4,11 @@
 #
 #   sh loadtests/run.sh steady|hotspot
 #
-# Exit code 0 only when every NFR-6 threshold is met (Locust) AND every invariant holds
-# (loadtests/check_invariants.sh). Variables (all optional; defaults = the NFR-6 run) are listed
+# Exit code 0 only when every performance target is met (Locust) AND every invariant holds
+# (loadtests/check_invariants.sh). Variables (all optional; defaults = the full run) are listed
 # in loadtests/README.md. Output directory: $LOAD_OUT_DIR, default
-# docs/loadtests/results/<scenario>-<UTC timestamp>/ (git-ignored, outside the
-# Docker build context), containing:
+# loadtests/results/<scenario>-<UTC timestamp>/ (git-ignored by loadtests/.gitignore),
+# containing:
 #   locust_stats.csv, locust_stats_history.csv, locust_failures.csv, locust_exceptions.csv,
 #   report.html, summary.json (thresholds and verdict), locust.log (console),
 #   client/outcomes-<pid>.tsv (key and status of every request), invariants.txt,
@@ -43,16 +43,16 @@ case "$SCENARIO" in
 esac
 
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-OUT_DIR="${LOAD_OUT_DIR:-docs/loadtests/results/$SCENARIO-$STAMP}"
+OUT_DIR="${LOAD_OUT_DIR:-loadtests/results/$SCENARIO-$STAMP}"
 mkdir -p "$OUT_DIR"
 OUT_ABS=$(cd "$OUT_DIR" && pwd)
 SPAWN_RATE=$(awk "BEGIN { print $USERS / $RAMP_S }")
 RUN_TIME_S=$((RAMP_S + DURATION_S))
 
-# Bulk payments before the run: the invariant check compares only this run's rows with the
-# client's outcomes.
+# Payment requests before the run: the invariant check compares only this run's requests with
+# the client's outcomes (the balance check itself always covers every payment since the seed).
 SINCE_ID=$($COMPOSE exec -T db psql -X -A -t -U autotest_reader -d firm_payments \
-    -c "SELECT coalesce(max(id), 0) FROM bulk_payments")
+    -c "SELECT coalesce(max(id), 0) FROM payment_requests")
 START_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 cat > "$OUT_ABS/run.env" <<EOF
@@ -66,7 +66,7 @@ run_time_s=$RUN_TIME_S
 locust_processes=$PROCESSES
 steady_rps=${RPS:-}
 hotspot_user_rps=${USER_RPS:-}
-since_bulk_payment_id=$SINCE_ID
+since_payment_request_id=$SINCE_ID
 commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
 EOF
 echo "run: $SCENARIO, $USERS users, ramp ${RAMP_S}s, steady ${DURATION_S}s -> $OUT_DIR"

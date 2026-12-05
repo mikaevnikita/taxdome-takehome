@@ -1,4 +1,4 @@
-# Firm Payments. Python is pinned by the base image (CLAUDE.md rule 5, PROJECT.md Approved stack).
+# Firm Payments. Python is pinned by the base image.
 # Targets:
 #   runtime - the service (no dev tools), started by Uvicorn
 #   dev     - runtime deps + dev tools (pytest, ruff, mypy, ...); the repository is bind-mounted

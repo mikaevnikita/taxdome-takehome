@@ -1,28 +1,31 @@
 # ADR 0003 — Mandatory idempotency key
 
-Status: accepted (2026-12-04)
+Status: accepted
 
 ## Context
-PRD FR-12 (owner decision): every request must carry an idempotency key; repeats with the same
-key and body return the first outcome; the same key with another body is rejected; concurrent
+A retry by a load balancer, middleware or client must never move money that the client did not
+explicitly ask to move again. Every request carries an idempotency key: a repeat with the same key
+and content returns the first outcome; the same key with different content is rejected; concurrent
 duplicates move money once.
 
 ## Decision
-- Header `Idempotency-Key`, `^[A-Za-z0-9_-]{1,64}$`, global scope (not per payer, so a replay
-  works even when the payer is unknown).
-- Table `idempotency_keys(key PK, request_hash, outcome JSONB, created_at)`. The key is claimed
-  first in the payment transaction with `INSERT … ON CONFLICT (key) DO NOTHING`. A concurrent
-  duplicate waits on the unique index until the first commits, then reads the stored outcome.
-- `request_hash` = SHA-256 of the canonical parsed request (amounts in cents), so formatting
-  differences are the same request.
-- Outcomes stored: 201 results and 422 denials. 400, 503 and 500 are not stored (their transaction
-  is not opened or is rolled back), so the key stays free for a corrected retry.
+- Header `Idempotency-Key`, `^[A-Za-z0-9_-]{1,64}$`, required, scoped to the paying firm.
+- Table `payment_requests(payer_firm_id, idempotency_key, kind, request JSONB, status_code,
+  response JSONB, created_at)`, `UNIQUE (payer_firm_id, idempotency_key)`.
+- The key is looked up **after** the payer row is locked, so requests with one (payer, key) run one
+  after another and the second sees the committed row. No pending state, no "busy" replay.
+- Same request = same payments in the same order (payee, amount in cents, description), compared by
+  value with the stored normalised request. Different → 409.
+- 201 and 422 outcomes are stored with the exact body and replayed. A stored 422 is replayed even
+  after a top-up: the client sends a new request with a new key.
+- Not stored: 400, 503, 500, and a 422 for an unknown payer (no payer row to scope the key to).
 
 ## Alternatives
-- Separate "claim" transaction before the payment transaction: needs a pending state and recovery
-  after crashes. Claiming inside the same transaction avoids both.
-- Optional key: rejected by the owner.
+- **Global key table claimed before the transfer**: needs a pending state and a "busy" answer for
+  concurrent duplicates.
+- **Request hash instead of the normalised request**: smaller, but not readable when investigating.
+- **Optional key**: a client that forgets it can pay twice on a retry.
 
 ## Consequences
-One extra row per request; no retention in this version (README improvement). A stored 422
-(e.g. insufficient funds) stays the answer for that key; a new attempt needs a new key.
+One request row per processed request, kept indefinitely (a retention job is a possible
+improvement). A repeat with an unknown payer is processed again; it changes nothing.

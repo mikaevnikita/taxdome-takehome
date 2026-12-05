@@ -7,7 +7,6 @@ bounds, description not only whitespace) happen when the route builds the comman
 All models are frozen.
 """
 
-from datetime import datetime
 from typing import Annotated, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -83,11 +82,9 @@ class PaymentOut(_Response):
 class BulkPaymentResponse(_Response):
     """Body of a 201 response (contract ``BulkPaymentResult``); payments in request order."""
 
-    bulk_payment_id: str
     payer_firm_uuid: str
     total: str
     payments: list[PaymentOut]
-    created_at: datetime
 
 
 class ErrorDetail(_Response):
